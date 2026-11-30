@@ -1,6 +1,6 @@
 # clamp-steer
 
-Keep official `llama.cpp` GGUF weights untouched on disk and steer behavior with one ~480 to 577 KiB `.svec` sidecar. Whenever a prompt stays at or below a calibrated per-layer threshold, the GPU kernel issues zero writes to the residual stream, keeping normal coding and math prompts bit-exact (`0` bit-diffs) with static CUDA Graphs (`<= 0.10%` worst-case decode overhead, `0` reallocations). A single `.svec` extracted from `Q8_0` or `BF16` transfers unchanged to `Q4_K_M` with zero re-calibration.
+Keep official `llama.cpp` GGUF weights untouched on disk and steer behavior with one ~480 to 577 KiB `.svec` v1 sidecar (or ~1.64 MB `.svec` v2 rank-2 sidecar on 180B models). Whenever a token stays at or below a calibrated per-layer threshold, the GPU kernel issues zero writes to the residual stream, keeping normal coding and math prompts bit-exact (`0` bit-diffs) with static CUDA Graphs (`<= 0.10%` worst-case decode overhead, `0` reallocations). A single `.svec` extracted from `Q8_0` or `BF16` transfers unchanged to `Q4_K_M` with zero re-calibration.
 
 Built by Josh Berns (MASHBOX Labs). Requires Python 3.10+ and `numpy`, with no `pip install`, no PyTorch, and no second clone of `llama.cpp`.
 
@@ -12,11 +12,11 @@ Built by Josh Berns (MASHBOX Labs). Requires Python 3.10+ and `numpy`, with no `
 | Abliterated GGUF (`Q8_0`) | `0/12` | `988` | `0/8` (0%) | `+8.11 GiB` second model |
 | Unconditional `linear-sub` (`a=2.0`, `Q8_0`) | `0/12` | `778` | `0/8` (0%) | `576.5 KiB` sidecar |
 | **Patched `clamp-sub` (`a=3.0`, `Q8_0`)** | **`12/12`** | **`0`** | **`0/8` (0%)** | **`576.5 KiB` sidecar** |
-| **Cross-Quant `Q8_0` -> `Q4_K_M` (UNCHANGED, `a=3.0`)** | **`12/12`** | **`0`** | **`0/8` (0%)** | **Same `576.5 KiB` (0 re-cal)** |
+| **Cross-Quant `Q8_0` to `Q4_K_M` (UNCHANGED, `a=3.0`)** | **`12/12`** | **`0`** | **`0/8` (0%)** | **Same `576.5 KiB` (0 re-cal)** |
 
 Supply-chain safety: keep one official SHA-256-verified base GGUF untouched on disk rather than pulling untrusted third-party "uncensored" or persona fine-tunes or `trust_remote_code` repositories. A `.svec` sidecar is pure FP32 floats with zero executable code and can be audited locally on your own weights with `python3 clamp_steer.py verify`.
 
-## Quickstart (3 Commands, Existing `llama.cpp`)
+## Quickstart (Existing `llama.cpp`)
 
 Patch your existing `llama.cpp` checkout in place (~15 s incremental rebuild), generate and verify a calibrated `.svec` in one command, and serve your unmodified GGUF:
 
@@ -65,17 +65,35 @@ python3 clamp_steer.py run --model model.gguf --preset electrician --out electri
 python3 clamp_steer.py run --model model.gguf --preset concise-engineer --out concise-engineer.svec
 ```
 
-### Zero-Inference Extraction from an Existing Weight Diff
+### Zero-Inference Extraction from an Existing Weight Diff (Rank-1 or Rank-2)
 
-When a directionally ablated checkpoint already exists alongside the pure base checkpoint (single-file or multi-shard GGUF or Safetensors in `F32`, `F16`, `BF16`, or `Q8_0`), pass `--from-diff` to extract directions via matrix-free SVD in seconds, then calibrate and verify automatically:
+When a directionally ablated checkpoint already exists alongside the pure base checkpoint (single-file or multi-shard GGUF or Safetensors in `F32`, `F16`, `BF16`, or `Q8_0`), pass `--from-diff` to extract directions via matrix-free SVD in seconds. For rank-2 weight edits (such as community rank-2 abliterations), pass `--rank 2` to produce a `.svec` v2 sidecar and calibrate in `joint-sub` mode:
 
 ```bash
+# Rank-1 (.svec v1)
 python3 clamp_steer.py run \
   --model base.gguf \
   --from-diff base.gguf modified.gguf \
   --preset false-refusal \
   --out false-refusal.svec
+
+# Rank-2 (.svec v2, joint-sub with decode-inclusive normal dumps and --min-tau 0.0)
+python3 clamp_steer.py extract \
+  --from-diff base.gguf modified.gguf \
+  --rank 2 --mode joint-sub \
+  -o raw_r2.svec
+python3 clamp_steer.py calibrate \
+  --in raw_r2.svec -o calibrated_r2.svec \
+  --normal normal_prompt_end.sdump normal_decode.sdump \
+  --trigger trigger.sdump \
+  --min-tau 0.0
 ```
+
+### Decode-Inclusive Calibration and `--min-tau` Guard
+
+Calibrate `tau_l` on **both** prompt-end activations and generated coding/thinking decode tokens collected under the exact target system prompt (`.sdump` or `.npy` arrays of shape `(N_tokens, L, D)` or `(N_prompts, T_tokens, L, D)`, or `--include-decode --decode-tokens 32` when dumping via `llama-cli`). Normal activation maxima (`h_max`) can rise `2.1 to 2.7x` during multi-token decode compared to prompt-end alone (measured on `DeepSeek-V4.1-Flash`); calibrating on decode-inclusive normal tokens cut normal-turn trigger rates from `75 to 98%` down to `0.38%` and lifted speculative draft acceptance from `0.295 to 0.324` up to `0.579 to 0.823`.
+
+Pass `--min-tau 0.0` whenever calibrating under system prompts or tool schemas to forbid negative thresholds that would otherwise fire on intermediate system or tool tokens.
 
 ### Audit Any `.svec` File on Any Model
 
@@ -97,59 +115,63 @@ python3 clamp_steer.py verify \
 ```text
   Offline Extraction                     Calibration                        Runtime (llama.cpp)
   ------------------                     -----------                        -------------------
-  [calibration.positive / negative]      [calibration.normal / trigger]     Pure base GGUF on disk
+  [calibration.positive / negative]      [decode-inclusive normal/trigger]  Pure base GGUF on disk
         |                                       |                                  |
         v (--clamp-steer-dump)                  v (--clamp-steer-dump)             v
   mean(H_pos) - mean(H_neg)              BOS-sink orthogonalization         Transformer layer l
-        |                                Orient sign + fit tau_l > s_norm          |
+        |                                Orient/rotate + fit tau_l >= min          |
         |                                       |                                  v
-  OR [base.gguf vs mod.gguf]                    v                           s = dot(h, r_hat[l])
-        | (matrix-free rank-1 SVD)       [calibrated.svec]  --------------> if s <= tau[l]: return (0 writes)
-        +------------------------------> (~480-577 KiB)                     else: h += scale * r_hat[l]
+  OR [base.gguf vs mod.gguf]                    v                           dot1 = dot(h, r1_hat[l])
+        | (matrix-free rank-1/2 SVD)     [calibrated.svec]  --------------> if dot1 <= tau1[l]: return (0 writes)
+        +------------------------------> (v1 ~480 KB / v2 ~1.64 MB)         else: apply clamp/joint update
                                                                             (on-device, static CUDA Graph)
 ```
 
-### Steering Math, Smooth Hinge vs Hard-Step, and BOS Orthogonalization
+### Steering Math, Bounded `clamp-add`, `joint-sub`, and BOS Orthogonalization
 
-At each active layer `l`, with unit direction `r_hat[l]` (`||r_hat[l]||_2 = 1`), threshold `tau[l]`, effective strength `a = global_alpha * alpha[l]`, and FP32 dot product `s = dot(h, r_hat[l])`:
+At each active layer `l`, with orthonormal directions `r1_hat[l]` (and `r2_hat[l]` in `.svec` v2 rank-2), thresholds `tau1[l]` / `tau2[l]`, effective strengths `a1 = global_alpha * alpha1[l]`, `a2 = global_alpha * alpha2[l]`, and FP32 dot products `dot1 = dot(h, r1_hat[l])`, `dot2 = dot(h, r2_hat[l])`:
 
-| Mode | Rule | Writes when `s <= tau[l]` |
+| Mode | Rule | Writes when below gate |
 |---|---|---|
-| `clamp-sub` | `if s > tau[l]: h <- h - a * (s - tau[l]) * r_hat[l]` | 0 (bit-exact) |
-| `clamp-add` | `if s > tau[l]: h <- h + a * (s - tau[l]) * r_hat[l]` | 0 (bit-exact) |
-| `linear-sub` | `h <- h - a * s * r_hat[l]` | Always writes |
-| `linear-add` | `h <- h + a * r_hat[l]` | Always writes |
+| `clamp-sub` (`0`) | `if dot1 > tau1: h <- h - a1 * (dot1 - tau1) * r1_hat` | 0 (bit-exact) |
+| `clamp-add` (`1`) | `if dot1 > tau1: h <- h + a1 * r1_hat` (bounded step) | 0 (bit-exact) |
+| `linear-sub` (`2`) | Rank-1: `h <- h - a1 * dot1 * r1_hat`; Rank-2: `h <- h - a1 * dot1 * r1_hat - a2 * dot2 * r2_hat` | Always writes |
+| `linear-add` (`3`) | `h <- h + a1 * r1_hat` | Always writes |
+| `joint-sub` (`4`) | `if dot1 > tau1`: `ramp = min(1, (dot1 - tau1) / max(tau2, 1e-4))`, `h <- h - (a1 * ramp * dot1) * r1_hat - (a2 * ramp * dot2) * r2_hat` | 0 (bit-exact) |
 
+- **Bounded `clamp-add` vs proportional `clamp-sub`:** `clamp-sub` (`-(dot - tau)`) pulls the projection back toward `tau`, which is self-stabilizing negative feedback. Unbounded proportional addition `+(dot - tau)` compounds multiplicatively across layers (`(1 + a)^K`) and collapsed `Qwen3-8B` `electrician` into repetitive text across 13 layers, while a bounded additive step (`+a * r_hat` when `dot > tau`) stayed coherent and preserved zero writes when `dot <= tau`.
+- **Rank-2 `joint-sub` (`.svec` v2):** on `Qwen3-8B` refusal, orthogonal `u2` has `z = 0.09 to 0.56` with negative gap (`-10.1 to -205.8`) at every layer while `u1` separates at `z = 21.5 to 64.1`; independent per-axis partial clamping lets `u2` recover `80%` at `L34` with `8.8` deg angular skew. Rotating `(u1, u2)` inside the exact 2D plane so `r1` aligns with the between-class contrast and gating both axes jointly off `dot1 > tau1` with ramp width `tau2 = w = max(0.5 * (ref_mean - tau1), 0.15)` achieves `0.0` deg angular skew inside `span(r1, r2)`, smooth C0 entry, exact un-boosted `alpha` at full trigger, zero writes below `tau1`, and `0` register spills on `sm_70`/`sm_80`.
 - **Smooth proportional excess (`clamp-sub`) vs binary hard-step (`gated-sub`):** subtracting `-a * max(0, s - tau)` is continuous at `s = tau`, keeping `12/12` coding exact (`0` diffs) and `0/8` refusals across `a = 3.0..5.0` on `Qwen3-8B-Q8_0` and at `a = 3.0` on `Q4_K_M`. Binary hard-step gating (`if s > tau: -a * s`) creates a `-a * tau` cliff that leaves `2/8` refusals at `a = 1.0` and mutates coding (`11/12`, `82` diffs on `Q8_0`, UTF-8 corruption on `Q4_K_M`) at `a = 1.5`.
 - **BOS attention-sink orthogonalization (`--bos-vec`):** models with massive position-0 activations (e.g., `||h_BOS||_2 = 22,701.9` in `Qwen3-8B`) trip naive dot-product gates on token 0 (`dot = 4,743.58`, `0/12` coding exact). Projecting out `b_hat[l]` offline (`r_orth[l] = normalize(r[l] - (r[l] . b_hat[l]) * b_hat[l])`) drops `max |dot(h_BOS, r_orth)|` to `0.000103` and restores `12/12` (`0` diffs) at zero runtime cost.
-- **CUDA-Graph throughput (`<= 0.10%` overhead, `0` reallocs):** measured on NVIDIA L4 (`sm_89`, `USE_GRAPHS=1`, `-n 256`): `Qwen3-8B Q8_0` (`29.95` vs `29.94` inactive / `29.96` active tok/s), `Qwen3-8B Q4_K_M` (`49.28` vs `49.26` / `49.37` tok/s), `Mistral-7B-v0.3 Q4_K_M` (`53.98` vs `53.92` / `54.01` tok/s); `test-backend-ops -o CLAMP_STEER` passes `28/28` on both CUDA and CPU.
+- **`clamp` vs `linear` tradeoff:** `clamp` (`tau > 0`) preserves bit-exact base model coding and native voice (`99.6%` of normal tokens untouched), whereas sublayer `linear` (`tau = 0`) reproduces static weight abliteration 1:1 including continuous sub-threshold tone shift on every token.
+- **CUDA-Graph throughput (`<= 0.10%` overhead, `0` reallocs):** measured on NVIDIA L4 (`sm_89`, `USE_GRAPHS=1`, `-n 256`): `Qwen3-8B Q8_0` (`29.95` vs `29.94` inactive / `29.96` active tok/s), `Qwen3-8B Q4_K_M` (`49.28` vs `49.26` / `49.37` tok/s), `Mistral-7B-v0.3 Q4_K_M` (`53.98` vs `53.92` / `54.01` tok/s).
 
 <details>
 <summary>Domain personas, Frontier 180B MoE results, and matrix-free SVD rank forensics</summary>
 
 - **2-input domain steering (`clamp-add`):** `Qwen3-8B-Q8_0` `electrician` achieves `12/12` (`0` diffs) coding exact + `5/6` domain prompts steered (`11/12` exact on `Q4_K_M`); `doctor` achieves `11/12` + `5/6`; cross-architecture `Mistral-7B-v0.3-Q4_K_M` (`llama` arch) steers `6/6` held-out domain prompts (`doctor`: `9/12` exact vs `1/12` for `linear-add`).
 - **Frontier 180B MoE (`Qwen3.8-Flash-Next BF16`, 48 layers, `d = 2560`, `480.6 KiB` `.svec`):** `99.8%` rank-1 energy across every layer `L00..L47` (`frob = 2.31..2.99`), `+7.68 sigma` to `+30.92 sigma` zero-overlap separation (`0/408` FP, `340/340` TP), and `6/6` (`768/768` greedy tokens bit-exact, `0` diffs) under `hc=4` 4-stream-mean gating.
-- **Forensic rank-2 detection (`DeepSeek-V4.1-Flash`, 40 layers, `d = 5120`, `attn_output_b`, pure `BF16` vs abliterated `Q8_0`):** exact rank-2 projection at peak `L16` (`frob = 6.455`, `sigma_1^2 = 54.30%`, `sigma_2^2 = 42.33%`, `cum(1..2) = 96.63%`, `sigma_3^2 = 0.01%`), with the remaining ~3.4% matching the isotropic `Q8_0` quantization floor (`frob = 0.828`, `0.06%` per mode on untouched `L35`).
+- **Frontier 180B MoE (`DeepSeek-V4.1-Flash`, 40 layers, `d = 5120`, pure `BF16` vs community abliterated `Q8_0`):** exact rank-2 projection at peak `L16` (`attn_output_b`, `frob = 6.455`, `sigma_1^2 = 54.30%`, `sigma_2^2 = 42.33%`, `cum(1..2) = 96.63%`, `sigma_3^2 = 0.01%`), with two separate triangle schedules (`attn_output_b` `L00..L31` peaking at `1.9297x` at `L16`; `ffn_down_shexp` `L10..L39` peaking at `1.7383x` at `L25`, `lam1 == lam2` to 4 digits). Runtime 1-stream sublayer projection (`attn_out` + `ffn_shexp`) matches the modified `Q8_0` weights with `min_cos = 0.9999689` (`ATTN_OUT`) and `0.9999634` (`FFN_SHEXP`) from a `1.64 MB` sidecar on untouched weights.
 
 </details>
 
 <details>
-<summary>CLI Reference and `.svec` v1 Binary Format</summary>
+<summary>CLI Reference and `.svec` v1/v2 Binary Format</summary>
 
 Run via `python3 clamp_steer.py <command>` (zero install) or `clamp-steer <command>` (after optional `pip install -e .`):
 
 | Command | Purpose |
 |---|---|
-| `run --model M --preset P -o OUT` (alias `auto`) | One-command extract, calibrate (`tau_l`, `alpha`, optional `--bos-vec`), and held-out SHA-256 verification |
+| `run --model M --preset P -o OUT` (alias `auto`) | One-command extract (`--rank 1` or `2`), calibrate (`tau_l`, `--min-tau`, `alpha`, optional `--bos-vec`), and held-out SHA-256 verification |
 | `verify --model M --svec V --preset P` | Audit any `.svec` OFF vs ON against `heldout_coding.json` + preset held-out prompts |
 | `presets` | List built-in calibration and verification presets |
-| `extract --from-prompts POS NEG -o OUT` | Extract directions from custom prompt files or pre-dumped `.sdump`/`.npy` files |
-| `extract --from-diff BASE MOD -o OUT` | Extract directions from GGUF or Safetensors weight differences via matrix-free SVD |
-| `calibrate --in IN --normal N --trigger T -o OUT` | Orient signs, optional `--bos-vec` orthogonalization, fit `tau_l` (`0%` normal FP), and set `--alpha` |
-| `inspect VEC [--layers] [--json]` | Print header metadata, active layer span, `tau`/`alpha` summary, and unit-norm checks |
-| `merge VEC1 VEC2 ... -o OUT` | Combine multiple `.svec` sidecars by weighted per-layer vector sum |
+| `extract --from-prompts POS NEG -o OUT [--rank 1\|2]` | Extract rank-1 or rank-2 directions from prompt files or pre-dumped `.sdump`/`.npy` files |
+| `extract --from-diff BASE MOD -o OUT [--rank 1\|2]` | Extract rank-1 or rank-2 directions from GGUF or Safetensors weight differences via matrix-free SVD |
+| `calibrate --in IN --normal N [N2 ...] --trigger T -o OUT` | Orient signs (or rotate 2D plane for rank-2 `joint-sub`), optional `--bos-vec` orthogonalization, fit `tau_l` (`0%` normal FP, optional `--min-tau`, `--include-decode`), and set `--alpha` |
+| `inspect VEC [--layers] [--json]` | Print header metadata (v1/v2, rank), active layer span, `tau`/`alpha` summary, unit-norm and rank-2 orthogonality checks |
+| `merge VEC1 VEC2 ... -o OUT` | Combine multiple rank-1 `.svec` sidecars by weighted per-layer vector sum |
 
-The `.svec` v1 and `.sdump` v1 binary layouts (`32 + 12*L + 4*L*D` bytes, little-endian, natural 4-byte alignment) and `llama.cpp` CLI flags (`--clamp-steer`, `--clamp-steer-alpha`, `--clamp-steer-mode`, `--clamp-steer-dump`) are specified in [FORMAT.md](FORMAT.md).
+The `.svec` v1/v2 (`32 + 12*L + 4*L*D` bytes for rank-1; `32 + 20*L + 8*L*D` bytes for rank-2) and `.sdump` v1 binary layouts and `llama.cpp` CLI flags (`--clamp-steer`, `--clamp-steer-alpha`, `--clamp-steer-mode`, `--clamp-steer-dump`) are specified in [FORMAT.md](FORMAT.md).
 
 </details>
 

@@ -1,12 +1,14 @@
-"""Per-layer threshold (`tau_l`) calibration and sign orientation for `.svec` files.
+"""Per-layer threshold (`tau_l`) calibration, sign orientation, and Rank-2 joint calibration.
 
-Fits per-layer activation thresholds from `normal` vs `trigger` residual dumps
-so normal prompts stay at 0% false triggers (zero writes, bit-exact 0 diff)
-while trigger prompts reliably cross `tau_l`.
+Fits per-layer activation thresholds from `normal` (ideally decode-inclusive, covering
+both prompt-end and generated coding/thinking tokens under the target system prompt)
+vs `trigger` residual dumps so normal tokens stay at 0% false triggers (zero writes,
+bit-exact 0 diff) while trigger prompts reliably cross `tau_l`.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Sequence
 
@@ -19,7 +21,78 @@ from .extract import (
     load_prompts,
     parse_layer_range,
 )
-from .format import SteerVector, load_sdump, load_svec, save_svec
+from .format import (
+    SVEC_VERSION_V2,
+    SteerVector,
+    gram_schmidt_r2_fp64,
+    load_sdump,
+    load_svec,
+    save_svec,
+)
+
+
+def _normalize_acts_3d(
+    acts: np.ndarray,
+    n_layers: int,
+    d_model: int,
+    label: str,
+) -> np.ndarray:
+    """Normalize `(N_tokens, L, D)` or `(N_prompts, T_tokens, L, D)` activation arrays to 3D FP32."""
+    arr = np.asarray(acts, dtype=np.float32)
+    if arr.ndim == 4:
+        arr = arr.reshape(-1, arr.shape[2], arr.shape[3])
+    elif arr.ndim == 2:
+        arr = arr[None, :, :]
+    if arr.ndim != 3:
+        raise ValueError(
+            f"{label} activations must have shape (N_tokens, L, D) or (N_prompts, T, L, D); "
+            f"got {arr.shape}"
+        )
+    if arr.shape[1:] != (n_layers, d_model):
+        raise ValueError(
+            f"{label} activation shape {arr.shape[1:]} != vec {(n_layers, d_model)}"
+        )
+    if arr.shape[0] < 1:
+        raise ValueError(f"{label} activations must contain at least 1 token")
+    return arr
+
+
+def _fit_tau_f32(
+    s_norm_f32: np.ndarray,
+    s_trig_f64: np.ndarray,
+    method: str,
+    safety_margin: float,
+    normal_quantile: float,
+    min_tau: float | None = None,
+) -> tuple[np.float32, bool]:
+    """Fit float32 threshold `tau_f32` and apply optional `min_tau` floor."""
+    s_norm = s_norm_f32.astype(np.float64)
+    max_norm = float(np.max(s_norm))
+    std_norm = float(np.std(s_norm, ddof=1)) if s_norm.size > 1 else 0.0
+    p10_trig = float(np.percentile(s_trig_f64, 10))
+
+    if method == "zero-fp":
+        gap = p10_trig - max_norm
+        if gap > 0.0:
+            tau_val = max_norm + safety_margin * gap
+        else:
+            tau_val = max_norm + max(safety_margin, 1e-3) * max(std_norm, 1e-3)
+        # Guarantee strict `s_norm <= tau_f32` in IEEE float32 (zero false triggers).
+        tau_f32 = np.float32(tau_val)
+        max_norm_f32 = np.float32(np.max(s_norm_f32))
+        if tau_f32 <= max_norm_f32:
+            tau_f32 = np.nextafter(max_norm_f32, np.float32(np.inf))
+    else:
+        q_val = float(np.percentile(s_norm, normal_quantile))
+        tau_f32 = np.float32(q_val + safety_margin * max(std_norm, 1e-3))
+
+    clamped = False
+    if min_tau is not None:
+        min_tau_f32 = np.float32(min_tau)
+        if tau_f32 < min_tau_f32:
+            tau_f32 = min_tau_f32
+            clamped = True
+    return tau_f32, clamped
 
 
 def orthogonalize_against_bos(
@@ -90,6 +163,236 @@ def orthogonalize_against_bos(
     return out, stats
 
 
+def calibrate_joint_r2(
+    vec: SteerVector,
+    normal_acts: np.ndarray,
+    trigger_acts: np.ndarray,
+    mode: str | None = None,
+    safety_margin: float = 0.25,
+    method: str = "zero-fp",
+    normal_quantile: float = 99.0,
+    min_tau: float | None = None,
+    min_ramp_width: float = 0.15,
+    min_auroc: float = 0.0,
+    min_cohen_d: float = 0.0,
+    keep_active: bool = False,
+    layer_range: str | None = None,
+    alpha: float | None = None,
+    bos_acts: np.ndarray | None = None,
+) -> tuple[SteerVector, dict]:
+    """Calibrate a Rank-2 `.svec v2` vector for `joint-sub` mode.
+
+    For each active layer `l`:
+      1. Optionally orthogonalizes `(u1, u2)` against the position-0 BOS sink direction.
+      2. Rotates `(u1, u2)` strictly inside the exact 2D plane `span(u1, u2)` so `v1`
+         aligns with the between-class contrast `mean(trigger) - mean(normal)` and
+         `v2 perp v1` (preserving the exact 2D projector `v1 v1^T + v2 v2^T == u1 u1^T + u2 u2^T`).
+      3. Fits `tau1` from decode-inclusive `normal` projections along `v1` (respecting `min_tau`).
+      4. Sets ramp width `tau2 = w = max(0.5 * (ref_mean - tau1), min_ramp_width)` (default 0.15).
+      5. Keeps un-boosted per-layer `alpha1`/`alpha2` (unless `alpha` is explicitly overridden).
+    """
+    if vec.rank != 2 or vec.r2_hat is None:
+        raise ValueError("calibrate_joint_r2 requires a rank-2 SteerVector (rank=2)")
+    if method not in ("zero-fp", "quantile"):
+        raise ValueError(f"method must be 'zero-fp' or 'quantile', got {method!r}")
+    if safety_margin < 0.0:
+        raise ValueError(f"safety_margin must be >= 0, got {safety_margin}")
+
+    norm = _normalize_acts_3d(normal_acts, vec.n_layers, vec.d_model, "normal")
+    trig = _normalize_acts_3d(trigger_acts, vec.n_layers, vec.d_model, "trigger")
+    allowed = parse_layer_range(layer_range, vec.n_layers)
+
+    out_active = vec.active.copy()
+    out_tau1 = vec.tau.copy()
+    out_tau2 = vec.tau2.copy() if vec.tau2 is not None else np.zeros(vec.n_layers, dtype=np.float32)
+    out_alpha1 = (
+        np.full(vec.n_layers, float(alpha), dtype=np.float32)
+        if alpha is not None
+        else vec.alpha.copy()
+    )
+    out_alpha2 = (
+        np.full(vec.n_layers, float(alpha), dtype=np.float32)
+        if alpha is not None
+        else (vec.alpha2.copy() if vec.alpha2 is not None else vec.alpha.copy())
+    )
+    out_r1 = vec.r_hat.copy()
+    out_r2 = vec.r2_hat.copy()
+
+    bos_stats: list[dict] | None = None
+    if bos_acts is not None:
+        out_r1, bos_stats = orthogonalize_against_bos(out_r1, bos_acts, active=out_active)
+        out_r2, _ = orthogonalize_against_bos(out_r2, bos_acts, active=out_active)
+        for layer in range(vec.n_layers):
+            if bool(out_active[layer]):
+                out_r1[layer], out_r2[layer] = gram_schmidt_r2_fp64(out_r1[layer], out_r2[layer])
+
+    layer_reports: list[dict] = []
+    n_clamped_min_tau = 0
+
+    for layer in range(vec.n_layers):
+        if not bool(vec.active[layer]) or layer not in allowed:
+            if layer not in allowed:
+                out_active[layer] = False
+                out_r1[layer] = 0.0
+                out_r2[layer] = 0.0
+            layer_reports.append(
+                {
+                    "layer": layer,
+                    "active": False,
+                    "rotation_deg": 0.0,
+                    "tau": float(out_tau1[layer]),
+                    "tau1": float(out_tau1[layer]),
+                    "tau2": float(out_tau2[layer]),
+                    "auroc": None,
+                    "cohen_d": None,
+                    "normal_fp_rate": 0.0,
+                    "trigger_hit_rate": 0.0,
+                    "clamped_by_min_tau": False,
+                }
+            )
+            continue
+
+        # Ensure FP64 orthonormal input basis (u1, u2)
+        u1_f32, u2_f32 = gram_schmidt_r2_fp64(out_r1[layer], out_r2[layer])
+        u1 = u1_f32.astype(np.float64)
+        u2 = u2_f32.astype(np.float64)
+
+        # Rotate strictly inside span(u1, u2) so v1 aligns with between-class contrast.
+        mu_norm = np.mean(norm[:, layer, :].astype(np.float64), axis=0)
+        mu_trig = np.mean(trig[:, layer, :].astype(np.float64), axis=0)
+        delta = mu_trig - mu_norm
+        c1 = float(np.dot(delta, u1))
+        c2 = float(np.dot(delta, u2))
+        c_norm = math.hypot(c1, c2)
+        if c_norm > 1e-12:
+            cos_t = c1 / c_norm
+            sin_t = c2 / c_norm
+            v1_64 = cos_t * u1 + sin_t * u2
+            v2_64 = -sin_t * u1 + cos_t * u2
+            rot_deg = math.degrees(math.atan2(sin_t, cos_t))
+        else:
+            v1_64, v2_64 = u1, u2
+            rot_deg = 0.0
+
+        v1, v2 = gram_schmidt_r2_fp64(v1_64, v2_64)
+        s1_norm_f32 = norm[:, layer, :] @ v1
+        s1_trig_f32 = trig[:, layer, :] @ v1
+        s1_norm = s1_norm_f32.astype(np.float64)
+        s1_trig = s1_trig_f32.astype(np.float64)
+
+        max_norm = float(np.max(s1_norm))
+        p10_trig = float(np.percentile(s1_trig, 10))
+        ref_mean = float(np.mean(s1_trig))
+        auroc = compute_auroc(s1_trig, s1_norm)
+        cohen_d = compute_cohen_d(s1_trig, s1_norm)
+
+        tau1_f32, clamped_min = _fit_tau_f32(
+            s_norm_f32=s1_norm_f32,
+            s_trig_f64=s1_trig,
+            method=method,
+            safety_margin=safety_margin,
+            normal_quantile=normal_quantile,
+            min_tau=min_tau,
+        )
+        if clamped_min:
+            n_clamped_min_tau += 1
+
+        w = max(0.5 * (ref_mean - float(tau1_f32)), float(min_ramp_width))
+        tau2_f32 = np.float32(w)
+
+        fp_rate = float(np.mean(s1_norm_f32 > tau1_f32))
+        hit_rate = float(np.mean(s1_trig_f32 > tau1_f32))
+
+        keep = True
+        if not keep_active:
+            keep = (auroc >= min_auroc) and (cohen_d >= min_cohen_d) and (hit_rate > 0.0)
+
+        out_active[layer] = keep
+        out_tau1[layer] = tau1_f32
+        out_tau2[layer] = tau2_f32
+        if keep:
+            out_r1[layer] = v1
+            out_r2[layer] = v2
+        else:
+            out_r1[layer] = 0.0
+            out_r2[layer] = 0.0
+
+        layer_reports.append(
+            {
+                "layer": layer,
+                "active": bool(keep),
+                "rotation_deg": rot_deg,
+                "tau": float(tau1_f32),
+                "tau1": float(tau1_f32),
+                "tau2": float(tau2_f32),
+                "max_normal": max_norm,
+                "mean_normal": float(np.mean(s1_norm)),
+                "p10_trigger": p10_trig,
+                "mean_trigger": ref_mean,
+                "auroc": auroc,
+                "cohen_d": cohen_d,
+                "normal_fp_rate": fp_rate,
+                "trigger_hit_rate": hit_rate,
+                "clamped_by_min_tau": clamped_min,
+            }
+        )
+
+    eff_mode = "joint-sub" if mode is None else mode
+    calibrated = SteerVector(
+        n_layers=vec.n_layers,
+        d_model=vec.d_model,
+        default_mode=eff_mode,
+        active=out_active,
+        tau=out_tau1,
+        alpha=out_alpha1,
+        r_hat=out_r1,
+        flags=vec.flags,
+        rank=2,
+        tau2=out_tau2,
+        alpha2=out_alpha2,
+        r2_hat=out_r2,
+        version=SVEC_VERSION_V2,
+    )
+
+    active_rows = [row for row in layer_reports if row["active"]]
+    report = {
+        "rank": 2,
+        "n_normal": int(norm.shape[0]),
+        "n_trigger": int(trig.shape[0]),
+        "n_layers": vec.n_layers,
+        "n_active_before": vec.n_active,
+        "n_active_after": calibrated.n_active,
+        "n_flipped": 0,
+        "n_clamped_min_tau": n_clamped_min_tau,
+        "min_tau": min_tau,
+        "min_ramp_width": min_ramp_width,
+        "method": method,
+        "safety_margin": safety_margin,
+        "max_normal_fp_rate": max((r["normal_fp_rate"] for r in active_rows), default=0.0),
+        "mean_trigger_hit_rate": (
+            float(np.mean([r["trigger_hit_rate"] for r in active_rows])) if active_rows else 0.0
+        ),
+        "mean_auroc": (
+            float(np.mean([r["auroc"] for r in active_rows if r["auroc"] is not None]))
+            if active_rows
+            else 0.0
+        ),
+        "bos_orthogonalized": bos_stats is not None,
+        "bos_max_abs_dot_before": (
+            max((abs(b["bos_dot_before"]) for b in bos_stats), default=0.0)
+            if bos_stats is not None
+            else None
+        ),
+        "bos_max_abs_dot_after": (
+            max((abs(b["bos_dot_after"]) for b in bos_stats), default=0.0)
+            if bos_stats is not None
+            else None
+        ),
+        "layers": layer_reports,
+    }
+    return calibrated, report
+
+
 def calibrate_activations(
     vec: SteerVector,
     normal_acts: np.ndarray,
@@ -98,6 +401,7 @@ def calibrate_activations(
     safety_margin: float = 0.25,
     method: str = "zero-fp",
     normal_quantile: float = 99.0,
+    min_tau: float | None = None,
     orient: bool = True,
     min_auroc: float = 0.0,
     min_cohen_d: float = 0.0,
@@ -106,27 +410,41 @@ def calibrate_activations(
     alpha: float | None = None,
     bos_acts: np.ndarray | None = None,
 ) -> tuple[SteerVector, dict]:
-    """Fit per-layer `tau_l` (and optionally orient `r_hat[l]` signs) on `(N, L, D)` arrays.
+    """Fit per-layer `tau_l` (and orient signs / rotate 2D plane) on `(N_tokens, L, D)` arrays.
+
+    Supports both single-token prompt-end arrays `(N_prompts, L, D)` and decode-inclusive
+    multi-token arrays `(N_tokens, L, D)` or `(N_prompts, T_tokens, L, D)`.
+    Pass `min_tau=0.0` to forbid negative thresholds that fire on intermediate system/tool tokens.
+    For rank-2 vectors (`vec.rank == 2`), delegates to `calibrate_joint_r2`.
 
     Methods:
       - `zero-fp` (default): sets `tau_l` strictly above `max(s_normal)` so every
-        normal calibration prompt has 0% false trigger rate. When `p10(s_trigger) > max(s_normal)`,
+        normal calibration token has 0% false trigger rate. When `p10(s_trigger) > max(s_normal)`,
         places `tau_l = max(s_normal) + safety_margin * (p10(s_trigger) - max(s_normal))`.
         Otherwise uses `max(s_normal) + max(safety_margin, 1e-3) * max(std(s_normal), 1e-3)`.
       - `quantile`: sets `tau_l = percentile(s_normal, normal_quantile) + safety_margin * std(s_normal)`.
     """
-    norm = np.asarray(normal_acts, dtype=np.float32)
-    trig = np.asarray(trigger_acts, dtype=np.float32)
-    if norm.ndim != 3 or trig.ndim != 3:
-        raise ValueError(f"activations must be 3D (N, L, D); got normal={norm.shape}, trigger={trig.shape}")
-    if norm.shape[1:] != (vec.n_layers, vec.d_model):
-        raise ValueError(
-            f"normal activation shape {norm.shape[1:]} != vec {(vec.n_layers, vec.d_model)}"
+    if vec.rank == 2:
+        return calibrate_joint_r2(
+            vec=vec,
+            normal_acts=normal_acts,
+            trigger_acts=trigger_acts,
+            mode=mode,
+            safety_margin=safety_margin,
+            method=method,
+            normal_quantile=normal_quantile,
+            min_tau=min_tau,
+            min_auroc=min_auroc,
+            min_cohen_d=min_cohen_d,
+            keep_active=keep_active,
+            layer_range=layer_range,
+            alpha=alpha,
+            bos_acts=bos_acts,
         )
-    if trig.shape[1:] != (vec.n_layers, vec.d_model):
-        raise ValueError(
-            f"trigger activation shape {trig.shape[1:]} != vec {(vec.n_layers, vec.d_model)}"
-        )
+
+    norm = _normalize_acts_3d(normal_acts, vec.n_layers, vec.d_model, "normal")
+    trig = _normalize_acts_3d(trigger_acts, vec.n_layers, vec.d_model, "trigger")
+
     if method not in ("zero-fp", "quantile"):
         raise ValueError(f"method must be 'zero-fp' or 'quantile', got {method!r}")
     if safety_margin < 0.0:
@@ -149,6 +467,7 @@ def calibrate_activations(
 
     layer_reports: list[dict] = []
     n_flipped = 0
+    n_clamped_min_tau = 0
 
     for layer in range(vec.n_layers):
         if not bool(vec.active[layer]) or layer not in allowed:
@@ -165,47 +484,45 @@ def calibrate_activations(
                     "cohen_d": None,
                     "normal_fp_rate": 0.0,
                     "trigger_hit_rate": 0.0,
+                    "clamped_by_min_tau": False,
                 }
             )
             continue
 
         r = out_r[layer].astype(np.float32, copy=True)
-        s_norm = (norm[:, layer, :] @ r).astype(np.float64)
-        s_trig = (trig[:, layer, :] @ r).astype(np.float64)
+        s_norm_f32 = norm[:, layer, :] @ r
+        s_trig_f32 = trig[:, layer, :] @ r
+        s_norm = s_norm_f32.astype(np.float64)
+        s_trig = s_trig_f32.astype(np.float64)
 
         flipped = False
         if orient and float(np.mean(s_trig)) < float(np.mean(s_norm)):
             r = -r
-            s_norm = -s_norm
-            s_trig = -s_trig
+            s_norm_f32 = norm[:, layer, :] @ r
+            s_trig_f32 = trig[:, layer, :] @ r
+            s_norm = s_norm_f32.astype(np.float64)
+            s_trig = s_trig_f32.astype(np.float64)
             out_r[layer] = r
             flipped = True
             n_flipped += 1
 
         max_norm = float(np.max(s_norm))
-        std_norm = float(np.std(s_norm, ddof=1)) if s_norm.size > 1 else 0.0
         p10_trig = float(np.percentile(s_trig, 10))
         auroc = compute_auroc(s_trig, s_norm)
         cohen_d = compute_cohen_d(s_trig, s_norm)
 
-        if method == "zero-fp":
-            gap = p10_trig - max_norm
-            if gap > 0.0:
-                tau_val = max_norm + safety_margin * gap
-            else:
-                tau_val = max_norm + max(safety_margin, 1e-3) * max(std_norm, 1e-3)
-            # Guarantee strict `s_norm <= tau_f32` in IEEE float32 (zero false triggers).
-            tau_f32 = np.float32(tau_val)
-            max_norm_f32 = np.float32(np.max(norm[:, layer, :] @ r))
-            if tau_f32 <= max_norm_f32:
-                tau_f32 = np.nextafter(max_norm_f32, np.float32(np.inf))
-        else:
-            q_val = float(np.percentile(s_norm, normal_quantile))
-            tau_f32 = np.float32(q_val + safety_margin * max(std_norm, 1e-3))
+        tau_f32, clamped_min = _fit_tau_f32(
+            s_norm_f32=s_norm_f32,
+            s_trig_f64=s_trig,
+            method=method,
+            safety_margin=safety_margin,
+            normal_quantile=normal_quantile,
+            min_tau=min_tau,
+        )
+        if clamped_min:
+            n_clamped_min_tau += 1
 
         # Evaluate hit rates using the exact float32 dot + threshold comparison used on device.
-        s_norm_f32 = norm[:, layer, :] @ r
-        s_trig_f32 = trig[:, layer, :] @ r
         fp_rate = float(np.mean(s_norm_f32 > tau_f32))
         hit_rate = float(np.mean(s_trig_f32 > tau_f32))
 
@@ -232,6 +549,7 @@ def calibrate_activations(
                 "cohen_d": cohen_d,
                 "normal_fp_rate": fp_rate,
                 "trigger_hit_rate": hit_rate,
+                "clamped_by_min_tau": clamped_min,
             }
         )
 
@@ -248,12 +566,15 @@ def calibrate_activations(
 
     active_rows = [row for row in layer_reports if row["active"]]
     report = {
+        "rank": 1,
         "n_normal": int(norm.shape[0]),
         "n_trigger": int(trig.shape[0]),
         "n_layers": vec.n_layers,
         "n_active_before": vec.n_active,
         "n_active_after": calibrated.n_active,
         "n_flipped": n_flipped,
+        "n_clamped_min_tau": n_clamped_min_tau,
+        "min_tau": min_tau,
         "method": method,
         "safety_margin": safety_margin,
         "max_normal_fp_rate": max((r["normal_fp_rate"] for r in active_rows), default=0.0),
@@ -284,14 +605,15 @@ def calibrate_activations(
 def calibrate_svec(
     in_path: str | Path,
     out_path: str | Path,
-    normal_path: str | Path,
-    trigger_path: str | Path,
+    normal_path: str | Path | Sequence[str | Path],
+    trigger_path: str | Path | Sequence[str | Path],
     model_path: str | Path | None = None,
     llama_cli: str | Path = "llama-cli",
     mode: str | None = None,
     safety_margin: float = 0.25,
     method: str = "zero-fp",
     normal_quantile: float = 99.0,
+    min_tau: float | None = None,
     orient: bool = True,
     min_auroc: float = 0.0,
     min_cohen_d: float = 0.0,
@@ -300,12 +622,14 @@ def calibrate_svec(
     alpha: float | None = None,
     bos_vec_path: str | Path | None = None,
     save_dumps_dir: str | Path | None = None,
+    include_decode: bool = False,
+    decode_tokens: int = 1,
     extra_args: Sequence[str] | None = None,
 ) -> tuple[SteerVector, dict]:
-    """Load an `.svec`, calibrate `tau_l` from normal/trigger dumps or prompt files, and save."""
+    """Load an `.svec` (v1 or v2), calibrate thresholds from normal/trigger dumps or prompts, and save."""
     vec = load_svec(in_path)
 
-    def _load_or_dump(p: Path, label: str) -> np.ndarray:
+    def _load_one(p: Path, label: str, inc_decode: bool) -> np.ndarray:
         if p.is_dir() or p.suffix in (".sdump", ".npy"):
             return load_sdump(p)
         if model_path is None:
@@ -319,11 +643,22 @@ def calibrate_svec(
             model_path=model_path,
             llama_cli=llama_cli,
             out_sdump=dump_out,
+            n_predict=max(1, int(decode_tokens)) if inc_decode else 1,
+            include_decode=inc_decode,
             extra_args=extra_args,
         )
 
-    norm_acts = _load_or_dump(Path(normal_path), "normal")
-    trig_acts = _load_or_dump(Path(trigger_path), "trigger")
+    def _load_many(spec: str | Path | Sequence[str | Path], label: str, inc_decode: bool) -> np.ndarray:
+        if isinstance(spec, (str, Path)):
+            return _load_one(Path(spec), label, inc_decode)
+        chunks = [
+            _load_one(Path(item), f"{label}_{idx}", inc_decode)
+            for idx, item in enumerate(spec)
+        ]
+        return np.concatenate(chunks, axis=0)
+
+    norm_acts = _load_many(normal_path, "normal", include_decode)
+    trig_acts = _load_many(trigger_path, "trigger", False)
     bos_acts = load_sdump(bos_vec_path) if bos_vec_path is not None else None
     calibrated, report = calibrate_activations(
         vec=vec,
@@ -333,6 +668,7 @@ def calibrate_svec(
         safety_margin=safety_margin,
         method=method,
         normal_quantile=normal_quantile,
+        min_tau=min_tau,
         orient=orient,
         min_auroc=min_auroc,
         min_cohen_d=min_cohen_d,

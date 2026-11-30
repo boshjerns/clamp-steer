@@ -15,6 +15,7 @@ import pytest
 
 from clamp_steer.calibrate import (
     calibrate_activations,
+    calibrate_joint_r2,
     calibrate_svec,
     orthogonalize_against_bos,
 )
@@ -25,13 +26,16 @@ from clamp_steer.extract import (
     extract_from_prompts,
     load_prompts,
     matrix_free_rank1_svd,
+    matrix_free_rank2_svd,
 )
 from clamp_steer.format import (
     SVEC_HEADER_SIZE,
     SVEC_MAGIC,
+    SVEC_V2_HEADER_FMT,
     SteerVector,
     apply_steer_numpy,
     format_inspect_table,
+    gram_schmidt_r2_fp64,
     inspect_svec,
     load_sdump,
     load_svec,
@@ -191,9 +195,9 @@ def test_apply_steer_numpy_all_four_modes_and_bit_exactness() -> None:
     orth_after = out_sub - np.dot(out_sub, r) * r
     assert float(np.max(np.abs(orth_after - orth))) < 1e-5
 
-    # Above threshold in clamp-add with alpha=0.5 -> dot(h', r) == s + 0.5*(s - tau) = 6.5
+    # Above threshold in bounded clamp-add with alpha=0.5 -> dot(h', r) == s + 0.5 = 5.5
     out_add = apply_steer_numpy(h_above, vec, 1, mode="clamp-add", global_alpha=0.5)
-    assert abs(float(np.dot(out_add, r)) - 6.5) < 1e-5
+    assert abs(float(np.dot(out_add, r)) - 5.5) < 1e-5
 
     # Unconditional linear-sub with alpha=1.0 -> orthogonalized (dot == 0) even when s <= tau
     out_lsub = apply_steer_numpy(h_below, vec, 1, mode="linear-sub", global_alpha=1.0)
@@ -865,3 +869,378 @@ def test_bos_attention_sink_orthogonalization(tmp_path: Path) -> None:
     assert cli_rep["bos_orthogonalized"] is True
     assert cli_rep["bos_max_abs_dot_after"] < 1e-2
     assert np.array_equal(apply_steer_numpy(h_bos[2], load_svec(out_p), 2), h_bos[2])
+
+
+def test_bounded_clamp_add_no_positive_feedback_blowup() -> None:
+    """Bounded clamp-add adds +alpha (never proportional +(s-tau)) and writes 0 when s <= tau."""
+    rng = np.random.default_rng(1001)
+    n_layers, d = 16, 64
+    r = _random_unit(rng, d)
+    orth = rng.standard_normal(d).astype(np.float32)
+    orth -= np.dot(orth, r) * r
+
+    tau = 2.0
+    alpha = 0.5
+    vec = SteerVector(
+        n_layers=n_layers,
+        d_model=d,
+        default_mode="clamp-add",
+        active=np.ones(n_layers, dtype=bool),
+        tau=np.full(n_layers, tau, dtype=np.float32),
+        alpha=np.full(n_layers, alpha, dtype=np.float32),
+        r_hat=np.tile(r[None, :], (n_layers, 1)),
+    )
+
+    # Below / at threshold: strictly bit-exact zero writes
+    h_below = (orth + 1.9 * r).astype(np.float32)
+    h_eq = (orth + 2.0 * r).astype(np.float32)
+    assert np.array_equal(apply_steer_numpy(h_below, vec, 0), h_below)
+    assert np.array_equal(apply_steer_numpy(h_eq, vec, 0), h_eq)
+
+    # Single-layer bounded step is independent of excess (s - tau)
+    h_near = (orth + 2.1 * r).astype(np.float32)
+    h_far = (orth + 200.0 * r).astype(np.float32)
+    out_near = apply_steer_numpy(h_near, vec, 0)
+    out_far = apply_steer_numpy(h_far, vec, 0)
+    assert abs((float(np.dot(out_near, r)) - 2.1) - alpha) < 1e-4
+    assert abs((float(np.dot(out_far, r)) - 200.0) - alpha) < 1e-4
+
+    # Across 16 layers, growth is strictly linear (+16 * alpha = +8.0), not exponential (1+a)^16
+    h_stack = (orth + 3.0 * r).astype(np.float32)
+    for layer in range(n_layers):
+        h_stack = apply_steer_numpy(h_stack, vec, layer)
+    assert abs(float(np.dot(h_stack, r)) - (3.0 + n_layers * alpha)) < 1e-3
+
+
+def test_min_tau_guard_and_decode_inclusive_calibration(tmp_path: Path) -> None:
+    """Verify --min-tau prevents negative thresholds and multi-token decode dumps work seamlessly."""
+    rng = np.random.default_rng(1002)
+    n_layers, d = 3, 48
+    r_true = _random_unit(rng, d)
+
+    # Prompt-end normal tokens sit strongly negative (-3.0 +/- 0.2), while trigger sits at +2.0.
+    # Without min_tau, zero-fp places tau < 0, which fires on intermediate tokens near 0.0.
+    h_prompt_end = rng.standard_normal((16, n_layers, d)).astype(np.float32) * 0.1
+    h_prompt_end[:, 1, :] -= 3.0 * r_true[None, :]
+
+    # Generated coding/thinking decode tokens reach +0.8 (higher than prompt-end alone!)
+    # Shape as 4D (N_prompts=8, T_decode=6, L, D) to verify 4D decode array support too.
+    h_decode_4d = rng.standard_normal((8, 6, n_layers, d)).astype(np.float32) * 0.1
+    h_decode_4d[:, :, 1, :] += 0.8 * r_true[None, None, :]
+
+    h_trig = rng.standard_normal((16, n_layers, d)).astype(np.float32) * 0.1
+    h_trig[:, 1, :] += 4.0 * r_true[None, :]
+
+    raw_vec = SteerVector(
+        n_layers=n_layers,
+        d_model=d,
+        default_mode="clamp-sub",
+        active=np.array([False, True, False]),
+        tau=np.zeros(n_layers, dtype=np.float32),
+        alpha=np.ones(n_layers, dtype=np.float32),
+        r_hat=np.vstack([np.zeros(d, np.float32), r_true, np.zeros(d, np.float32)]),
+    )
+
+    # 1. Without min_tau on negative prompt-end normal activations, tau is negative
+    cal_neg, _ = calibrate_activations(raw_vec, h_prompt_end, h_trig, safety_margin=0.25)
+    assert float(cal_neg.tau[1]) < 0.0
+
+    # 2. With min_tau=0.0, tau is clamped up to >= 0.0 while preserving 0% normal FP
+    cal_guard, rep_guard = calibrate_activations(
+        raw_vec, h_prompt_end, h_trig, safety_margin=0.25, min_tau=0.0
+    )
+    assert float(cal_guard.tau[1]) == 0.0
+    assert rep_guard["n_clamped_min_tau"] == 1
+    assert rep_guard["max_normal_fp_rate"] == 0.0
+
+    # 3. 4D decode-inclusive normal array raises tau above all decode tokens (0% FP on both)
+    cal_dec, rep_dec = calibrate_activations(
+        raw_vec, h_decode_4d, h_trig, safety_margin=0.25, min_tau=0.0
+    )
+    assert rep_dec["n_normal"] == 48  # 8 * 6 flattened seamlessly
+    assert rep_dec["max_normal_fp_rate"] == 0.0
+    assert float(cal_dec.tau[1]) > 0.8
+    assert np.array_equal(
+        apply_steer_numpy(h_decode_4d.reshape(-1, n_layers, d)[:, 1, :], cal_dec, 1),
+        h_decode_4d.reshape(-1, n_layers, d)[:, 1, :],
+    )
+
+    # 4. CLI multi-file --normal prompt_end.sdump decode.npy --min-tau 0.0
+    raw_p = save_svec(tmp_path / "raw.svec", raw_vec)
+    pe_p = save_sdump(tmp_path / "prompt_end.sdump", h_prompt_end)
+    dec_npy = tmp_path / "decode.npy"
+    np.save(dec_npy, h_decode_4d)
+    trig_p = save_sdump(tmp_path / "trig.sdump", h_trig)
+    out_p = tmp_path / "cal_multi.svec"
+    rep_p = tmp_path / "cal_multi.json"
+    assert cli_main([
+        "calibrate", "--in", str(raw_p), "-o", str(out_p),
+        "--normal", str(pe_p), str(dec_npy),
+        "--trigger", str(trig_p),
+        "--min-tau", "0.0", "--json-out", str(rep_p),
+    ]) == 0
+    cli_rep = json.loads(rep_p.read_text(encoding="utf-8"))
+    assert cli_rep["n_normal"] == 16 + 48
+    assert cli_rep["max_normal_fp_rate"] == 0.0
+    assert float(load_svec(out_p).tau[1]) > 0.8
+
+
+def test_svec_v2_rank2_roundtrip_and_gram_schmidt(tmp_path: Path) -> None:
+    """Verify .svec v2 (rank=2) exact wire format and FP64 Gram-Schmidt orthonormalization on save & load."""
+    rng = np.random.default_rng(1003)
+    n_layers, d_model = 5, 64
+    active = np.array([False, True, True, False, True], dtype=bool)
+    tau1 = np.array([0.0, 1.5, 2.25, 0.0, 0.75], dtype=np.float32)
+    tau2 = np.array([0.0, 0.5, 0.35, 0.0, 0.2], dtype=np.float32)
+    alpha1 = np.array([1.0, 1.0, 1.2, 1.0, 0.9], dtype=np.float32)
+    alpha2 = np.array([1.0, 1.0, 1.2, 1.0, 0.9], dtype=np.float32)
+
+    # Deliberately supply non-unit, non-orthogonal (r1, r2) with strong overlap
+    r1 = np.zeros((n_layers, d_model), dtype=np.float32)
+    r2 = np.zeros((n_layers, d_model), dtype=np.float32)
+    for l in range(n_layers):
+        if active[l]:
+            a = _random_unit(rng, d_model)
+            b = _random_unit(rng, d_model)
+            r1[l] = 2.5 * a
+            r2[l] = 1.7 * a + 0.9 * b
+
+    vec = SteerVector(
+        n_layers=n_layers,
+        d_model=d_model,
+        default_mode="joint-sub",
+        active=active,
+        tau=tau1,
+        alpha=alpha1,
+        r_hat=r1,
+        rank=2,
+        tau2=tau2,
+        alpha2=alpha2,
+        r2_hat=r2,
+    )
+    out = save_svec(tmp_path / "rank2.svec", vec)
+
+    # Exact wire size: 32 + 20*L + 8*L*D
+    raw = out.read_bytes()
+    assert len(raw) == 32 + 20 * n_layers + 8 * n_layers * d_model
+    magic, ver, l_hdr, d_hdr, mode_id, rank_hdr, flags_hdr, reserved = struct.unpack_from(
+        SVEC_V2_HEADER_FMT, raw, 0
+    )
+    assert magic == SVEC_MAGIC
+    assert ver == 2
+    assert (l_hdr, d_hdr, mode_id, rank_hdr, flags_hdr) == (n_layers, d_model, 4, 2, 0)
+    assert reserved == b"\x00" * 4
+
+    loaded = load_svec(out)
+    assert loaded.version == 2
+    assert loaded.rank == 2
+    assert loaded.default_mode == "joint-sub"
+    assert np.array_equal(loaded.active, active)
+    assert np.array_equal(loaded.tau, tau1)
+    assert np.array_equal(loaded.tau2, tau2)
+    assert np.array_equal(loaded.alpha, alpha1)
+    assert np.array_equal(loaded.alpha2, alpha2)
+    assert loaded.r2_hat is not None
+    for l in range(n_layers):
+        if active[l]:
+            n1 = float(np.linalg.norm(loaded.r_hat[l].astype(np.float64)))
+            n2 = float(np.linalg.norm(loaded.r2_hat[l].astype(np.float64)))
+            d12 = abs(float(np.dot(loaded.r_hat[l].astype(np.float64), loaded.r2_hat[l].astype(np.float64))))
+            assert abs(n1 - 1.0) < 1e-6
+            assert abs(n2 - 1.0) < 1e-6
+            assert d12 < 1e-6
+        else:
+            assert np.all(loaded.r_hat[l] == 0.0)
+            assert np.all(loaded.r2_hat[l] == 0.0)
+
+    # Write a slightly skewed v2 file directly to disk and confirm load_svec orthonormalizes on load
+    skew_path = tmp_path / "skewed_v2.svec"
+    skew_r2 = loaded.r2_hat.copy()
+    skew_r2[1] = loaded.r2_hat[1] + 0.25 * loaded.r_hat[1]
+    with skew_path.open("wb") as f:
+        f.write(struct.pack(SVEC_V2_HEADER_FMT, SVEC_MAGIC, 2, n_layers, d_model, 4, 2, 0, b"\x00" * 4))
+        f.write(active.astype("<u4").tobytes())
+        f.write(tau1.astype("<f4").tobytes())
+        f.write(tau2.astype("<f4").tobytes())
+        f.write(alpha1.astype("<f4").tobytes())
+        f.write(alpha2.astype("<f4").tobytes())
+        f.write(loaded.r_hat.astype("<f4").tobytes())
+        f.write(skew_r2.astype("<f4").tobytes())
+
+    info_skew = inspect_svec(skew_path)
+    assert info_skew["max_r1_r2_abs_dot"] > 0.2
+    reloaded = load_svec(skew_path)
+    assert reloaded.r2_hat is not None
+    assert abs(float(np.dot(reloaded.r_hat[1].astype(np.float64), reloaded.r2_hat[1].astype(np.float64)))) < 1e-6
+
+    info = inspect_svec(out)
+    assert info["version"] == 2 and info["rank"] == 2
+    assert info["max_r1_r2_abs_dot"] < 1e-6
+    table = format_inspect_table(info, show_layers=True)
+    assert "SVEC v2 (rank=2" in table
+    assert "joint-sub" in table
+
+
+def test_joint_sub_math_zero_write_zero_skew_and_full_projection() -> None:
+    """Verify joint-sub math: 0 writes below tau1, 0.0 deg angular skew in ramp, exact full projection above tau1+w."""
+    rng = np.random.default_rng(1004)
+    d = 128
+    r1, r2 = gram_schmidt_r2_fp64(_random_unit(rng, d), _random_unit(rng, d))
+    orth = rng.standard_normal(d).astype(np.float32)
+    orth -= np.dot(orth, r1) * r1 + np.dot(orth, r2) * r2
+
+    tau1 = 2.0
+    w = 1.0  # tau2 = ramp width
+    vec = SteerVector(
+        n_layers=2,
+        d_model=d,
+        default_mode="joint-sub",
+        active=np.array([False, True]),
+        tau=np.array([0.0, tau1], dtype=np.float32),
+        alpha=np.array([1.0, 1.0], dtype=np.float32),
+        r_hat=np.vstack([np.zeros(d, np.float32), r1]),
+        rank=2,
+        tau2=np.array([0.0, w], dtype=np.float32),
+        alpha2=np.array([1.0, 1.0], dtype=np.float32),
+        r2_hat=np.vstack([np.zeros(d, np.float32), r2]),
+    )
+
+    # 1. Below / at tau1 (even with huge dot2 = 10.0!): strictly bit-exact ZERO writes
+    h_below = (orth + 1.5 * r1 + 10.0 * r2).astype(np.float32)
+    h_eq = (orth + 2.0 * r1 + 10.0 * r2).astype(np.float32)
+    assert np.array_equal(apply_steer_numpy(h_below, vec, 1), h_below)
+    assert np.array_equal(apply_steer_numpy(h_eq, vec, 1), h_eq)
+
+    # 2. Inside ramp region (dot1 = 2.4 -> ramp = 0.4, dot2 = 3.2):
+    #    BOTH axes scale by (1 - 0.4) = 0.6 -> 0.0 deg angular skew inside span(r1, r2)!
+    h_ramp = (orth + 2.4 * r1 + 3.2 * r2).astype(np.float32)
+    out_ramp = apply_steer_numpy(h_ramp, vec, 1, global_alpha=1.0)
+    d1_before, d2_before = float(np.dot(h_ramp, r1)), float(np.dot(h_ramp, r2))
+    d1_after, d2_after = float(np.dot(out_ramp, r1)), float(np.dot(out_ramp, r2))
+    assert abs(d1_after - 0.6 * d1_before) < 1e-5
+    assert abs(d2_after - 0.6 * d2_before) < 1e-5
+    ang_before = np.degrees(np.arctan2(d2_before, d1_before))
+    ang_after = np.degrees(np.arctan2(d2_after, d1_after))
+    assert abs(ang_after - ang_before) < 1e-4  # 0.0 deg angular skew!
+    orth_after = out_ramp - d1_after * r1 - d2_after * r2
+    assert float(np.max(np.abs(orth_after - orth))) < 1e-5
+
+    # 3. Smooth C0 transition just above tau1 (dot1 = tau1 + 1e-3)
+    h_edge = (orth + (tau1 + 1e-3) * r1 + 3.0 * r2).astype(np.float32)
+    out_edge = apply_steer_numpy(h_edge, vec, 1, global_alpha=1.0)
+    assert float(np.linalg.norm(out_edge - h_edge)) < 0.01
+
+    # 4. Above full trigger (dot1 = 5.0 >= tau1 + w = 3.0 -> ramp = 1.0):
+    #    exact un-boosted alpha=1.0 full rank-2 projection removal (never drops r2!)
+    h_full = (orth + 5.0 * r1 - 4.0 * r2).astype(np.float32)
+    out_full = apply_steer_numpy(h_full, vec, 1, global_alpha=1.0)
+    assert abs(float(np.dot(out_full, r1))) < 1e-5
+    assert abs(float(np.dot(out_full, r2))) < 1e-5
+    assert float(np.max(np.abs(out_full - orth))) < 1e-5
+
+    # 5. Rank-2 linear-sub removes both components unconditionally even when dot1 <= tau1
+    out_lsub = apply_steer_numpy(h_below, vec, 1, mode="linear-sub", global_alpha=1.0)
+    assert abs(float(np.dot(out_lsub, r1))) < 1e-5
+    assert abs(float(np.dot(out_lsub, r2))) < 1e-5
+
+
+def test_rank2_svd_extraction_and_joint_r2_calibration(tmp_path: Path) -> None:
+    """Verify matrix-free rank-2 SVD extraction and joint-R2 plane-preserving calibration."""
+    rng = np.random.default_rng(1005)
+    n_layers, d_model, d_in = 4, 64, 128
+
+    true_planes: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    base_tensors: dict[str, tuple[np.ndarray, str]] = {}
+    mod_tensors: dict[str, tuple[np.ndarray, str]] = {}
+
+    for l in range(n_layers):
+        w_attn = rng.standard_normal((d_model, d_in)).astype(np.float32)
+        w_ffn = rng.standard_normal((d_model, d_in)).astype(np.float32)
+        base_tensors[f"blk.{l}.attn_output_b.weight"] = (w_attn, "BF16")
+        base_tensors[f"blk.{l}.ffn_down_shexp.weight"] = (w_ffn, "BF16")
+
+        if l in (1, 2):
+            u1, u2 = gram_schmidt_r2_fp64(_random_unit(rng, d_model), _random_unit(rng, d_model))
+            true_planes[l] = (u1, u2)
+            # Exact rank-2 ablation with close singular values (lambda1 = 1.5, lambda2 = 1.35)
+            w_attn_mod = w_attn - 1.5 * np.outer(u1, u1 @ w_attn) - 1.35 * np.outer(u2, u2 @ w_attn)
+            w_ffn_mod = w_ffn - 1.5 * np.outer(u1, u1 @ w_ffn) - 1.35 * np.outer(u2, u2 @ w_ffn)
+            mod_tensors[f"blk.{l}.attn_output_b.weight"] = (w_attn_mod, "BF16")
+            mod_tensors[f"blk.{l}.ffn_down_shexp.weight"] = (w_ffn_mod, "BF16")
+        else:
+            mod_tensors[f"blk.{l}.attn_output_b.weight"] = (w_attn, "BF16")
+            mod_tensors[f"blk.{l}.ffn_down_shexp.weight"] = (w_ffn, "BF16")
+
+    base_gguf = write_gguf_minimal(tmp_path / "base_r2.gguf", base_tensors)
+    mod_gguf = write_gguf_minimal(tmp_path / "mod_r2.gguf", mod_tensors)
+
+    raw_r2_path = tmp_path / "raw_r2.svec"
+    assert cli_main([
+        "extract", "--from-diff", str(base_gguf), str(mod_gguf),
+        "--rank", "2", "--min-diff-norm", "0.5", "-o", str(raw_r2_path),
+    ]) == 0
+
+    vec_r2 = load_svec(raw_r2_path)
+    assert vec_r2.version == 2
+    assert vec_r2.rank == 2
+    assert vec_r2.default_mode == "joint-sub"
+    assert vec_r2.active.tolist() == [False, True, True, False]
+    assert vec_r2.r2_hat is not None
+
+    # Check exact 2D subspace recovery: projector P_hat == P_true
+    for l in (1, 2):
+        u1_t, u2_t = true_planes[l]
+        p_true = np.outer(u1_t, u1_t) + np.outer(u2_t, u2_t)
+        p_hat = np.outer(vec_r2.r_hat[l], vec_r2.r_hat[l]) + np.outer(vec_r2.r2_hat[l], vec_r2.r2_hat[l])
+        assert float(np.linalg.norm(p_hat - p_true)) < 0.02
+        assert abs(float(np.dot(vec_r2.r_hat[l], vec_r2.r2_hat[l]))) < 1e-6
+
+    # Also verify direct matrix_free_rank2_svd reports >99% cumulative energy on exact rank-2 diff
+    d_test = 1.5 * np.outer(true_planes[1][0], rng.standard_normal(200)) + 1.45 * np.outer(
+        true_planes[1][1], rng.standard_normal(200)
+    )
+    _, _, s1, s2, e1, e2, cum2 = matrix_free_rank2_svd([d_test.astype(np.float32)], col_chunk=64)
+    assert s1 >= s2 > 0.0
+    assert cum2 > 0.9999 and abs((e1 + e2) - cum2) < 1e-6
+
+    # Now calibrate with decode-inclusive normal vs trigger where contrast lies at an arbitrary
+    # angle inside span(u1, u2) (35 deg from u1 toward u2)
+    h_norm = rng.standard_normal((40, n_layers, d_model)).astype(np.float32) * 0.25
+    h_trig = rng.standard_normal((32, n_layers, d_model)).astype(np.float32) * 0.25
+    for l in (1, 2):
+        u1_t, u2_t = true_planes[l]
+        c_dir = np.cos(np.radians(35.0)) * u1_t + np.sin(np.radians(35.0)) * u2_t
+        h_trig[:, l, :] += 6.0 * c_dir[None, :]
+        # Add large variance along the orthogonal in-plane axis too (like u2 in Qwen3-8B!)
+        o_dir = -np.sin(np.radians(35.0)) * u1_t + np.cos(np.radians(35.0)) * u2_t
+        h_trig[:, l, :] += (rng.standard_normal(32).astype(np.float32) * 3.0)[:, None] * o_dir[None, :]
+
+    cal_r2, rep_r2 = calibrate_joint_r2(
+        vec=vec_r2,
+        normal_acts=h_norm,
+        trigger_acts=h_trig,
+        min_tau=0.0,
+    )
+    assert cal_r2.version == 2 and cal_r2.rank == 2
+    assert cal_r2.default_mode == "joint-sub"
+    assert rep_r2["max_normal_fp_rate"] == 0.0
+    assert rep_r2["mean_auroc"] == 1.0
+    assert cal_r2.r2_hat is not None and cal_r2.tau2 is not None and cal_r2.alpha2 is not None
+
+    for l in (1, 2):
+        # Rotation stayed strictly inside the EXACT same 2D plane!
+        p_before = np.outer(vec_r2.r_hat[l], vec_r2.r_hat[l]) + np.outer(vec_r2.r2_hat[l], vec_r2.r2_hat[l])
+        p_after = np.outer(cal_r2.r_hat[l], cal_r2.r_hat[l]) + np.outer(cal_r2.r2_hat[l], cal_r2.r2_hat[l])
+        assert float(np.linalg.norm(p_after - p_before)) < 1e-4
+        # Un-boosted alpha preserved (1.0)
+        assert float(cal_r2.alpha[l]) == 1.0 and float(cal_r2.alpha2[l]) == 1.0
+        # Ramp width tau2 == max(0.5 * (ref_mean - tau1), 0.15)
+        ref_mean = float(np.mean(h_trig[:, l, :] @ cal_r2.r_hat[l]))
+        expected_w = max(0.5 * (ref_mean - float(cal_r2.tau[l])), 0.15)
+        assert abs(float(cal_r2.tau2[l]) - expected_w) < 1e-4
+        # Bit-exact on EVERY normal token!
+        assert np.array_equal(apply_steer_numpy(h_norm[:, l, :], cal_r2, l), h_norm[:, l, :])
+        # Trigger tokens fully projected out across BOTH r1 and r2!
+        steered_trig = apply_steer_numpy(h_trig[:, l, :], cal_r2, l)
+        assert float(np.max(np.abs(steered_trig @ cal_r2.r_hat[l]))) < 1e-4
+        assert float(np.max(np.abs(steered_trig @ cal_r2.r2_hat[l]))) < 1e-4

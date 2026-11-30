@@ -45,9 +45,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--llama-cli", default=None, help="Path to patched llama-cli binary (auto-detected if omitted)")
     p_run.add_argument("--mode", choices=sorted(MODE_TO_ID), default=None, help="Override preset default_mode")
+    p_run.add_argument("--rank", type=int, choices=(1, 2), default=1, help="Subspace rank: 1 (.svec v1) or 2 (.svec v2)")
     p_run.add_argument("--alpha", type=float, default=None, help="Per-layer strength multiplier (default: preset default_alpha)")
     p_run.add_argument("--safety-margin", type=float, default=0.25, help="Zero-FP calibration margin above max normal score")
     p_run.add_argument("--method", choices=("zero-fp", "quantile"), default="zero-fp", help="Threshold fitting method")
+    p_run.add_argument(
+        "--min-tau",
+        type=float,
+        default=None,
+        help="Minimum allowed threshold tau (e.g. 0.0 to forbid negative thresholds on intermediate system/tool tokens)",
+    )
     p_run.add_argument("--min-auroc", type=float, default=0.75, help="Deactivate layers below this calibration AUROC")
     p_run.add_argument("--min-cohen-d", type=float, default=0.0, help="Deactivate layers below this Cohen's d")
     p_run.add_argument("--layers", default=None, help="Restrict active layers, e.g. 12:40")
@@ -83,7 +90,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--from-diff",
         nargs=2,
         metavar=("BASE", "MODIFIED"),
-        help="Zero-inference matrix-free rank-1 SVD from base and modified GGUF/Safetensors checkpoints",
+        help="Zero-inference matrix-free rank-1 or rank-2 SVD from base and modified GGUF/Safetensors checkpoints",
     )
     p_ext.add_argument("-o", "--out", required=True, help="Output `.svec` path")
     p_ext.add_argument(
@@ -97,7 +104,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=sorted(MODE_TO_ID),
         default=None,
-        help="Default steering mode in header (default: clamp-add for prompts, clamp-sub for diff)",
+        help="Default steering mode in header (default: clamp-add for prompts, clamp-sub for rank-1 diff, joint-sub for rank-2)",
+    )
+    p_ext.add_argument(
+        "--rank",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="Subspace rank: 1 (.svec v1) or 2 (.svec v2 with FP64 Gram-Schmidt orthonormalization)",
     )
     p_ext.add_argument("--layers", default=None, help="Active layer subset, e.g. 12:40 or 8-32")
     p_ext.add_argument("--alpha", type=float, default=1.0, help="Initial per-layer alpha (default: 1.0)")
@@ -110,8 +124,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Custom regex with (?P<layer>\\d+) group for --from-diff tensor matching",
     )
     p_ext.add_argument("--min-diff-norm", type=float, default=1e-5, help="Min sigma_1 to mark layer active")
-    p_ext.add_argument("--min-rank1-energy", type=float, default=0.0, help="Min sigma_1^2 / ||DeltaW||_F^2")
-    p_ext.add_argument("--svd-iters", type=int, default=24, help="Max power-iteration steps per layer")
+    p_ext.add_argument("--min-rank1-energy", type=float, default=0.0, help="Min rank energy ratio (rank-1 or cum rank-2)")
+    p_ext.add_argument("--svd-iters", type=int, default=24, help="Max power/subspace iteration steps per layer")
     p_ext.add_argument("--no-align-signs", action="store_true", help="Disable adjacent-layer sign smoothing")
     p_ext.add_argument("--json-out", default=None, help="Write extraction report JSON to path")
     p_ext.add_argument("--extra-arg", action="append", default=[], help="Extra flag passed to llama-cli")
@@ -119,12 +133,22 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- calibrate ---
     p_cal = sub.add_parser(
         "calibrate",
-        help="Fit per-layer tau_l thresholds (and orient signs) from normal vs trigger prompts/dumps",
+        help="Fit per-layer tau_l thresholds (and orient signs / rotate rank-2 plane) from normal vs trigger prompts/dumps",
     )
-    p_cal.add_argument("--in", dest="in_path", required=True, help="Input `.svec` file")
+    p_cal.add_argument("--in", dest="in_path", required=True, help="Input `.svec` file (v1 or v2)")
     p_cal.add_argument("-o", "--out", required=True, help="Output calibrated `.svec` file")
-    p_cal.add_argument("--normal", required=True, help="Normal prompts (.txt/.jsonl) or dump (.sdump/.npy)")
-    p_cal.add_argument("--trigger", required=True, help="Trigger prompts (.txt/.jsonl) or dump (.sdump/.npy)")
+    p_cal.add_argument(
+        "--normal",
+        nargs="+",
+        required=True,
+        help="Normal prompts (.txt/.jsonl) or one or more dump files/dirs (.sdump/.npy, including decode tokens)",
+    )
+    p_cal.add_argument(
+        "--trigger",
+        nargs="+",
+        required=True,
+        help="Trigger prompts (.txt/.jsonl) or one or more dump files/dirs (.sdump/.npy)",
+    )
     p_cal.add_argument("-m", "--model", default=None, help="GGUF model path (for .txt/.jsonl inputs)")
     p_cal.add_argument("--llama-cli", default="llama-cli", help="Path to patched llama-cli binary")
     p_cal.add_argument("--mode", choices=sorted(MODE_TO_ID), default=None, help="Override default_mode")
@@ -137,7 +161,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cal.add_argument("--safety-margin", type=float, default=0.25, help="Margin above max normal score")
     p_cal.add_argument("--normal-quantile", type=float, default=99.0, help="Percentile for quantile method")
-    p_cal.add_argument("--no-orient", action="store_true", help="Do not flip r_hat[l] sign automatically")
+    p_cal.add_argument(
+        "--min-tau",
+        type=float,
+        default=None,
+        help="Minimum allowed threshold tau (e.g. 0.0 to forbid negative thresholds on intermediate system/tool tokens)",
+    )
+    p_cal.add_argument(
+        "--include-decode",
+        action="store_true",
+        help="When dumping normal prompts with llama-cli, retain all generated decode tokens alongside prompt-end",
+    )
+    p_cal.add_argument(
+        "--decode-tokens",
+        type=int,
+        default=32,
+        help="Number of decode tokens per normal prompt when --include-decode is set (default: 32)",
+    )
+    p_cal.add_argument("--no-orient", action="store_true", help="Do not flip r_hat[l] sign automatically (rank-1)")
     p_cal.add_argument("--min-auroc", type=float, default=0.0, help="Deactivate layers below this AUROC")
     p_cal.add_argument("--min-cohen-d", type=float, default=0.0, help="Deactivate layers below this Cohen's d")
     p_cal.add_argument("--keep-active", action="store_true", help="Preserve input active mask unchanged")
@@ -158,7 +199,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("--json", dest="as_json", action="store_true", help="Print JSON instead of table")
 
     # --- merge ---
-    p_mrg = sub.add_parser("merge", help="Combine multiple `.svec` files by weighted per-layer sum")
+    p_mrg = sub.add_parser("merge", help="Combine multiple rank-1 `.svec` files by weighted per-layer sum")
     p_mrg.add_argument("inputs", nargs="+", help="Input `.svec` files")
     p_mrg.add_argument("-o", "--out", required=True, help="Output merged `.svec` file")
     p_mrg.add_argument("--weights", nargs="+", type=float, default=None, help="Per-input weights")
@@ -211,8 +252,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from_diff=tuple(args.from_diff) if args.from_diff else None,
             mode=args.mode,
             alpha=args.alpha,
+            rank=args.rank,
             safety_margin=args.safety_margin,
             method=args.method,
+            min_tau=args.min_tau,
             min_auroc=args.min_auroc,
             min_cohen_d=args.min_cohen_d,
             layers=args.layers,
@@ -226,7 +269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cal = res["calibrate"]
         print(
             f"Built {res['out']} ({res['svec_bytes'] / 1024.0:.1f} KiB): "
-            f"preset={res['preset']}, mode={res['mode']}, alpha={res['alpha']:.2f}, "
+            f"preset={res['preset']}, rank={res['rank']}, mode={res['mode']}, alpha={res['alpha']:.2f}, "
             f"active={res['n_active']}/{res['n_layers']}, "
             f"cal_normal_fp={cal['max_normal_fp_rate'] * 100.0:.2f}%, "
             f"cal_trigger_hit={cal['mean_trigger_hit_rate'] * 100.0:.1f}%"
@@ -255,7 +298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "extract":
         if args.from_prompts is not None:
-            mode = args.mode or "clamp-add"
+            mode = args.mode or ("joint-sub" if args.rank == 2 else "clamp-add")
             vec, report = extract_from_prompts(
                 positive_path=args.from_prompts[0],
                 negative_path=args.from_prompts[1],
@@ -267,16 +310,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_cohen_d=args.min_cohen_d,
                 min_auroc=args.min_auroc,
                 alpha=args.alpha,
+                rank=args.rank,
                 save_dumps_dir=args.save_dumps_dir,
                 extra_args=args.extra_arg,
             )
             print(
-                f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, "
+                f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank={vec.rank}, "
                 f"active={vec.n_active}/{vec.n_layers}, mode={vec.default_mode} "
                 f"(from {report['n_pos']} pos / {report['n_neg']} neg)"
             )
         else:
-            mode = args.mode or "clamp-sub"
+            mode = args.mode or ("joint-sub" if args.rank == 2 else "clamp-sub")
             vec, report = extract_from_diff(
                 base_path=args.from_diff[0],
                 modified_path=args.from_diff[1],
@@ -287,18 +331,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_rank1_energy=args.min_rank1_energy,
                 layer_range=args.layers,
                 alpha=args.alpha,
+                rank=args.rank,
                 n_iters=args.svd_iters,
                 align_adjacent_signs=not args.no_align_signs,
             )
-            active_energies = [
-                row["rank1_energy"] for row in report["layers"] if row["active"]
-            ]
-            med_e = sum(active_energies) / len(active_energies) if active_energies else 0.0
-            print(
-                f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, "
-                f"active={vec.n_active}/{vec.n_layers}, mode={vec.default_mode}, "
-                f"mean_rank1_energy={med_e:.4f}"
-            )
+            if args.rank == 2:
+                active_energies = [
+                    row["cum_rank2_energy"] for row in report["layers"] if row["active"]
+                ]
+                med_e = sum(active_energies) / len(active_energies) if active_energies else 0.0
+                print(
+                    f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank=2, "
+                    f"active={vec.n_active}/{vec.n_layers}, mode={vec.default_mode}, "
+                    f"mean_cum_rank2_energy={med_e:.4f}"
+                )
+            else:
+                active_energies = [
+                    row["rank1_energy"] for row in report["layers"] if row["active"]
+                ]
+                med_e = sum(active_energies) / len(active_energies) if active_energies else 0.0
+                print(
+                    f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank=1, "
+                    f"active={vec.n_active}/{vec.n_layers}, mode={vec.default_mode}, "
+                    f"mean_rank1_energy={med_e:.4f}"
+                )
             print(f"Note: {report['sign_note']}")
 
         if args.json_out:
@@ -306,17 +362,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "calibrate":
+        normal_spec = args.normal[0] if len(args.normal) == 1 else args.normal
+        trigger_spec = args.trigger[0] if len(args.trigger) == 1 else args.trigger
         vec, report = calibrate_svec(
             in_path=args.in_path,
             out_path=args.out,
-            normal_path=args.normal,
-            trigger_path=args.trigger,
+            normal_path=normal_spec,
+            trigger_path=trigger_spec,
             model_path=args.model,
             llama_cli=resolve_llama_cli(args.llama_cli),
             mode=args.mode,
             safety_margin=args.safety_margin,
             method=args.method,
             normal_quantile=args.normal_quantile,
+            min_tau=args.min_tau,
             orient=not args.no_orient,
             min_auroc=args.min_auroc,
             min_cohen_d=args.min_cohen_d,
@@ -325,11 +384,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             alpha=args.alpha,
             bos_vec_path=args.bos_vec,
             save_dumps_dir=args.save_dumps_dir,
+            include_decode=args.include_decode,
+            decode_tokens=args.decode_tokens,
             extra_args=args.extra_arg,
         )
         print(
-            f"Calibrated {args.out}: active={vec.n_active}/{vec.n_layers}, "
-            f"flipped={report['n_flipped']}, "
+            f"Calibrated {args.out}: rank={vec.rank}, active={vec.n_active}/{vec.n_layers}, "
+            f"mode={vec.default_mode}, flipped={report['n_flipped']}, "
             f"max_normal_fp={report['max_normal_fp_rate'] * 100.0:.2f}%, "
             f"mean_trigger_hit={report['mean_trigger_hit_rate'] * 100.0:.1f}%, "
             f"mean_auroc={report['mean_auroc']:.3f}"

@@ -1,6 +1,12 @@
 """clamp-steer: conditional clamped activation steering toolkit for llama.cpp."""
 
-from .calibrate import calibrate_activations, calibrate_svec, orthogonalize_against_bos
+from .calibrate import (
+    calibrate_activations,
+    calibrate_joint_r2,
+    calibrate_svec,
+    orthogonalize_against_bos,
+)
+from .extract import matrix_free_rank1_svd, matrix_free_rank2_svd
 from .format import (
     ID_TO_MODE,
     MODE_TO_ID,
@@ -8,9 +14,11 @@ from .format import (
     SDUMP_VERSION,
     SVEC_MAGIC,
     SVEC_VERSION,
+    SVEC_VERSION_V2,
     SteerVector,
     apply_steer_numpy,
     format_inspect_table,
+    gram_schmidt_r2_fp64,
     inspect_svec,
     load_sdump,
     load_svec,
@@ -27,7 +35,7 @@ from .presets import (
     load_preset,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "BUILTIN_PRESET_NAMES",
@@ -37,19 +45,24 @@ __all__ = [
     "SDUMP_VERSION",
     "SVEC_MAGIC",
     "SVEC_VERSION",
+    "SVEC_VERSION_V2",
     "SteerVector",
     "__version__",
     "apply_steer_numpy",
     "calibrate_activations",
+    "calibrate_joint_r2",
     "calibrate_svec",
     "check_preset_disjointness",
     "format_inspect_table",
+    "gram_schmidt_r2_fp64",
     "inspect_svec",
     "list_presets",
     "load_heldout_coding",
     "load_preset",
     "load_sdump",
     "load_svec",
+    "matrix_free_rank1_svd",
+    "matrix_free_rank2_svd",
     "merge_svec",
     "orthogonalize_against_bos",
     "resolve_llama_cli",

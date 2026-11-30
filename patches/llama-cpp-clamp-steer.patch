@@ -8,14 +8,14 @@ index 7b9db42..7884c90 100644
      ));
 +    add_opt(common_arg(
 +        {"--clamp-steer", "--clamp-steer-vec"}, "FNAME",
-+        "load a conditional clamped steering vector (.svec v1 or control-vector .gguf)",
++        "load a conditional clamped steering vector (.svec v1/v2 or control-vector .gguf)",
 +        [](common_params & params, const std::string & value) {
 +            params.clamp_steer_vec = value;
 +        }
 +    ));
 +    add_opt(common_arg(
 +        {"--clamp-steer-mode"}, "MODE",
-+        "steering mode: clamp-sub, clamp-add, linear-sub, linear-add (default: file default_mode)",
++        "steering mode: clamp-sub, clamp-add, linear-sub, linear-add, joint-sub (default: file default_mode)",
 +        [](common_params & params, const std::string & value) {
 +            params.clamp_steer_mode = value;
 +        }
@@ -138,7 +138,7 @@ index b009d46..4621ff4 100644
      llama_context * lctx = llama_init_from_model(model, cparams);
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
-@@ -1460,7 +1519,250 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1460,7 +1519,347 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
          params.ctx_shift = false;
      }
  
@@ -152,6 +152,7 @@ index b009d46..4621ff4 100644
 +            else if (s == "clamp-add")  { out = LLAMA_CVEC_MODE_CLAMP_ADD;  return true; }
 +            else if (s == "linear-sub") { out = LLAMA_CVEC_MODE_LINEAR_SUB; return true; }
 +            else if (s == "linear-add") { out = LLAMA_CVEC_MODE_LINEAR_ADD; return true; }
++            else if (s == "joint-sub")  { out = LLAMA_CVEC_MODE_JOINT_SUB;  return true; }
 +            return false;
 +        };
 +
@@ -161,11 +162,12 @@ index b009d46..4621ff4 100644
 +                case LLAMA_CVEC_MODE_CLAMP_ADD:  return "clamp-add";
 +                case LLAMA_CVEC_MODE_LINEAR_SUB: return "linear-sub";
 +                case LLAMA_CVEC_MODE_LINEAR_ADD: return "linear-add";
++                case LLAMA_CVEC_MODE_JOINT_SUB:  return "joint-sub";
 +                default:                         return "add";
 +            }
 +        };
 +
-+        // Detect .svec v1 ("SVEC") vs .gguf ("GGUF")
++        // Detect .svec v1/v2 ("SVEC") vs .gguf ("GGUF")
 +        char magic[4] = {};
 +        {
 +            FILE * fp = std::fopen(params.clamp_steer_vec.c_str(), "rb");
@@ -184,11 +186,15 @@ index b009d46..4621ff4 100644
 +        llama_cvec_mode      steer_mode = LLAMA_CVEC_MODE_CLAMP_SUB;
 +        float                steer_alpha = params.clamp_steer_alpha_set ? params.clamp_steer_alpha : 1.0f;
 +        int32_t              n_embd = -1;
++        int32_t              steer_rank = 1;
 +        std::vector<float>   tau((size_t) n_layer, 0.0f);
++        std::vector<float>   tau2((size_t) n_layer, 0.0f);
 +        std::vector<float>   alpha_scale((size_t) n_layer, 1.0f);
++        std::vector<float>   alpha2_scale((size_t) n_layer, 1.0f);
 +        std::vector<uint8_t> has_dir((size_t) n_layer, 0);
 +        std::vector<uint8_t> layer_mask((size_t) n_layer, 0);
 +        std::vector<float>   data;
++        std::vector<float>   data2;
 +
 +        if (std::memcmp(magic, "SVEC", 4) == 0) {
 +            FILE * fp = std::fopen(params.clamp_steer_vec.c_str(), "rb");
@@ -206,10 +212,28 @@ index b009d46..4621ff4 100644
 +            const uint32_t file_l    = hdr[2];
 +            const uint32_t file_d    = hdr[3];
 +            const uint32_t def_mode  = hdr[4];
-+            const uint32_t flags     = hdr[5];
-+            if (ver != 1u || flags != 0u || def_mode > 3u) {
-+                COM_ERR("unsupported .svec header in '%s' (version=%u, flags=%u, mode=%u)\n",
-+                        params.clamp_steer_vec.c_str(), ver, flags, def_mode);
++            uint32_t file_rank       = 1u;
++            uint32_t flags           = 0u;
++            if (ver == 1u) {
++                flags = hdr[5];
++                if (flags != 0u || def_mode > 3u) {
++                    COM_ERR("unsupported .svec v1 header in '%s' (flags=%u, mode=%u)\n",
++                            params.clamp_steer_vec.c_str(), flags, def_mode);
++                    std::fclose(fp);
++                    return res;
++                }
++            } else if (ver == 2u) {
++                file_rank = hdr[5];
++                flags     = hdr[6];
++                if ((file_rank != 1u && file_rank != 2u) || flags != 0u || def_mode > 4u) {
++                    COM_ERR("unsupported .svec v2 header in '%s' (rank=%u, flags=%u, mode=%u)\n",
++                            params.clamp_steer_vec.c_str(), file_rank, flags, def_mode);
++                    std::fclose(fp);
++                    return res;
++                }
++            } else {
++                COM_ERR("unsupported .svec version %u in '%s' (expected 1 or 2)\n",
++                        ver, params.clamp_steer_vec.c_str());
 +                std::fclose(fp);
 +                return res;
 +            }
@@ -221,15 +245,29 @@ index b009d46..4621ff4 100644
 +            }
 +
 +            steer_mode = (llama_cvec_mode) (def_mode + 1u);
++            steer_rank = (int32_t) file_rank;
 +            n_embd     = (int32_t) file_d;
 +
 +            std::vector<uint32_t> active_u32(file_l, 0);
 +            data.resize((size_t) file_l * (size_t) file_d);
-+            const bool ok =
-+                std::fread(active_u32.data(),  sizeof(uint32_t), file_l, fp) == file_l &&
-+                std::fread(tau.data(),         sizeof(float),    file_l, fp) == file_l &&
-+                std::fread(alpha_scale.data(), sizeof(float),    file_l, fp) == file_l &&
-+                std::fread(data.data(),        sizeof(float),    data.size(), fp) == data.size();
++            bool ok = false;
++            if (steer_rank == 1) {
++                ok =
++                    std::fread(active_u32.data(),  sizeof(uint32_t), file_l, fp) == file_l &&
++                    std::fread(tau.data(),         sizeof(float),    file_l, fp) == file_l &&
++                    std::fread(alpha_scale.data(), sizeof(float),    file_l, fp) == file_l &&
++                    std::fread(data.data(),        sizeof(float),    data.size(), fp) == data.size();
++            } else {
++                data2.resize((size_t) file_l * (size_t) file_d);
++                ok =
++                    std::fread(active_u32.data(),   sizeof(uint32_t), file_l, fp) == file_l &&
++                    std::fread(tau.data(),          sizeof(float),    file_l, fp) == file_l &&
++                    std::fread(tau2.data(),         sizeof(float),    file_l, fp) == file_l &&
++                    std::fread(alpha_scale.data(),  sizeof(float),    file_l, fp) == file_l &&
++                    std::fread(alpha2_scale.data(), sizeof(float),    file_l, fp) == file_l &&
++                    std::fread(data.data(),         sizeof(float),    data.size(), fp) == data.size() &&
++                    std::fread(data2.data(),        sizeof(float),    data2.size(), fp) == data2.size();
++            }
 +            std::fclose(fp);
 +            if (!ok) {
 +                COM_ERR("truncated .svec body in '%s'\n", params.clamp_steer_vec.c_str());
@@ -238,18 +276,52 @@ index b009d46..4621ff4 100644
 +
 +            for (int32_t il = 0; il < n_layer; il++) {
 +                if (active_u32[il] != 0u) {
-+                    float * dst = data.data() + (size_t) il * (size_t) n_embd;
-+                    double norm2 = 0.0;
++                    float * dst1 = data.data() + (size_t) il * (size_t) n_embd;
++                    double norm1_sq = 0.0;
 +                    for (int32_t j = 0; j < n_embd; j++) {
-+                        norm2 += (double) dst[j] * (double) dst[j];
++                        norm1_sq += (double) dst1[j] * (double) dst1[j];
 +                    }
-+                    if (norm2 > 0.0) {
-+                        const float inv_norm = (float) (1.0 / std::sqrt(norm2));
++                    if (norm1_sq <= 0.0) {
++                        continue;
++                    }
++                    const double inv1 = 1.0 / std::sqrt(norm1_sq);
++                    if (steer_rank == 1) {
 +                        for (int32_t j = 0; j < n_embd; j++) {
-+                            dst[j] *= inv_norm;
++                            dst1[j] = (float) ((double) dst1[j] * inv1);
 +                        }
 +                        has_dir[il]    = 1;
 +                        layer_mask[il] = 1;
++                    } else {
++                        // Two-pass FP64 modified Gram-Schmidt: enforce r2 perp r1
++                        float * dst2 = data2.data() + (size_t) il * (size_t) n_embd;
++                        std::vector<double> u1((size_t) n_embd);
++                        std::vector<double> u2((size_t) n_embd);
++                        for (int32_t j = 0; j < n_embd; j++) {
++                            u1[j] = (double) dst1[j] * inv1;
++                            u2[j] = (double) dst2[j];
++                        }
++                        for (int pass = 0; pass < 2; pass++) {
++                            double dot12 = 0.0;
++                            for (int32_t j = 0; j < n_embd; j++) {
++                                dot12 += u2[j] * u1[j];
++                            }
++                            for (int32_t j = 0; j < n_embd; j++) {
++                                u2[j] -= dot12 * u1[j];
++                            }
++                        }
++                        double norm2_sq = 0.0;
++                        for (int32_t j = 0; j < n_embd; j++) {
++                            norm2_sq += u2[j] * u2[j];
++                        }
++                        if (norm2_sq > 0.0) {
++                            const double inv2 = 1.0 / std::sqrt(norm2_sq);
++                            for (int32_t j = 0; j < n_embd; j++) {
++                                dst1[j] = (float) u1[j];
++                                dst2[j] = (float) (u2[j] * inv2);
++                            }
++                            has_dir[il]    = 1;
++                            layer_mask[il] = 1;
++                        }
 +                    }
 +                }
 +            }
@@ -347,7 +419,7 @@ index b009d46..4621ff4 100644
 +
 +        if (!params.clamp_steer_mode.empty()) {
 +            if (!parse_mode(params.clamp_steer_mode, steer_mode)) {
-+                COM_ERR("invalid --clamp-steer-mode '%s' (expected clamp-sub, clamp-add, linear-sub, linear-add)\n",
++                COM_ERR("invalid --clamp-steer-mode '%s' (expected clamp-sub, clamp-add, linear-sub, linear-add, joint-sub)\n",
 +                        params.clamp_steer_mode.c_str());
 +                return res;
 +            }
@@ -365,27 +437,52 @@ index b009d46..4621ff4 100644
 +            n_active += layer_mask[il];
 +        }
 +
-+        int err = llama_set_adapter_cvec_steer(
-+                lctx,
-+                data.data(),
-+                data.size(),
-+                n_embd,
-+                il_start,
-+                il_end,
-+                steer_mode,
-+                steer_alpha,
-+                tau.data(),
-+                tau.size(),
-+                alpha_scale.data(),
-+                alpha_scale.size(),
-+                layer_mask.data(),
-+                layer_mask.size());
++        int err = 0;
++        if (steer_rank == 2) {
++            err = llama_set_adapter_cvec_steer_r2(
++                    lctx,
++                    data.data(),
++                    data.size(),
++                    data2.data(),
++                    data2.size(),
++                    n_embd,
++                    il_start,
++                    il_end,
++                    steer_mode,
++                    steer_alpha,
++                    tau.data(),
++                    tau.size(),
++                    tau2.data(),
++                    tau2.size(),
++                    alpha_scale.data(),
++                    alpha_scale.size(),
++                    alpha2_scale.data(),
++                    alpha2_scale.size(),
++                    layer_mask.data(),
++                    layer_mask.size());
++        } else {
++            err = llama_set_adapter_cvec_steer(
++                    lctx,
++                    data.data(),
++                    data.size(),
++                    n_embd,
++                    il_start,
++                    il_end,
++                    steer_mode,
++                    steer_alpha,
++                    tau.data(),
++                    tau.size(),
++                    alpha_scale.data(),
++                    alpha_scale.size(),
++                    layer_mask.data(),
++                    layer_mask.size());
++        }
 +        if (err) {
 +            return res;
 +        }
 +
-+        COM_INF("clamp-steer: loaded '%s' (mode=%s, alpha=%.3f, active_layers=%d/%d, n_embd=%d)\n",
-+                params.clamp_steer_vec.c_str(), mode_to_str(steer_mode), steer_alpha, n_active, n_layer, n_embd);
++        COM_INF("clamp-steer: loaded '%s' (rank=%d, mode=%s, alpha=%.3f, active_layers=%d/%d, n_embd=%d)\n",
++                params.clamp_steer_vec.c_str(), steer_rank, mode_to_str(steer_mode), steer_alpha, n_active, n_layer, n_embd);
 +    } else if (!params.control_vectors.empty()) {
          if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
          if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
@@ -440,7 +537,7 @@ index 4666b82..0f3bf57 100644
  
          GGML_OP_UNARY,
  
-@@ -2581,6 +2582,30 @@ extern "C" {
+@@ -2581,6 +2582,52 @@ extern "C" {
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
  
@@ -449,9 +546,11 @@ index 4666b82..0f3bf57 100644
 +        GGML_CLAMP_STEER_CLAMP_ADD  = 1,
 +        GGML_CLAMP_STEER_LINEAR_SUB = 2,
 +        GGML_CLAMP_STEER_LINEAR_ADD = 3,
++        GGML_CLAMP_STEER_JOINT_SUB  = 4,
 +    };
 +
 +    // conditional clamped directional projection / steering along unit vector b
++    // (rank-1: b has shape [d]; rank-2: b has shape [d, 2] with orthonormal rows r1, r2)
 +    GGML_API struct ggml_tensor * ggml_clamp_steer(
 +            struct ggml_context * ctx,
 +            struct ggml_tensor  * a,
@@ -466,6 +565,26 @@ index 4666b82..0f3bf57 100644
 +            struct ggml_tensor  * b,
 +                          float   alpha,
 +                          float   tau,
++                        int32_t   mode);
++
++    GGML_API struct ggml_tensor * ggml_clamp_steer_r2(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * b,
++                          float   alpha1,
++                          float   alpha2,
++                          float   tau1,
++                          float   tau2,
++                        int32_t   mode);
++
++    GGML_API struct ggml_tensor * ggml_clamp_steer_r2_inplace(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,
++            struct ggml_tensor  * b,
++                          float   alpha1,
++                          float   alpha2,
++                          float   tau1,
++                          float   tau2,
 +                        int32_t   mode);
 +
      // custom operators
@@ -524,7 +643,7 @@ diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
 index d01b6c1..644c698 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -12716,3 +12716,100 @@ void ggml_compute_forward_lightning_indexer(
+@@ -12716,3 +12716,176 @@ void ggml_compute_forward_lightning_indexer(
          }
      }
  }
@@ -543,16 +662,19 @@ index d01b6c1..644c698 100644
 +    GGML_ASSERT(src0->nb[0] == sizeof(float));
 +    GGML_ASSERT(dst->nb[0]  == sizeof(float));
 +    GGML_ASSERT(ggml_is_contiguous(src1));
-+    GGML_ASSERT(src1->ne[0] == src0->ne[0]);
++    GGML_ASSERT(src1->ne[0] == src0->ne[0] && (src1->ne[1] == 1 || src1->ne[1] == 2));
 +
-+    const float   alpha = ggml_get_op_params_f32(dst, 0);
-+    const float   tau   = ggml_get_op_params_f32(dst, 1);
-+    const int32_t mode  = ggml_get_op_params_i32(dst, 2);
++    const float   alpha1 = ggml_get_op_params_f32(dst, 0);
++    const float   tau1   = ggml_get_op_params_f32(dst, 1);
++    const int32_t mode   = ggml_get_op_params_i32(dst, 2);
++    const float   alpha2 = ggml_get_op_params_f32(dst, 3);
++    const float   tau2   = ggml_get_op_params_f32(dst, 4);
 +
 +    const int64_t ne00 = src0->ne[0];
 +    const int64_t ne01 = src0->ne[1];
 +    const int64_t ne02 = src0->ne[2];
 +    const int64_t ne03 = src0->ne[3];
++    const bool    is_r2 = (src1->ne[1] == 2);
 +
 +    const size_t nb01 = src0->nb[1];
 +    const size_t nb02 = src0->nb[2];
@@ -562,7 +684,8 @@ index d01b6c1..644c698 100644
 +    const size_t nb2 = dst->nb[2];
 +    const size_t nb3 = dst->nb[3];
 +
-+    const float * r = (const float *) src1->data;
++    const float * r1 = (const float *) src1->data;
++    const float * r2 = is_r2 ? (r1 + ne00) : nullptr;
 +
 +    const int ith = params->ith;
 +    const int nth = params->nth;
@@ -577,35 +700,107 @@ index d01b6c1..644c698 100644
 +        const float * x = (const float *) ((const char *) src0->data + i01 * nb01 + i02 * nb02 + i03 * nb03);
 +        float       * y = (float *)       ((char *)       dst->data  + i01 * nb1  + i02 * nb2  + i03 * nb3);
 +
++        if (is_r2) {
++            bool  active = false;
++            float c1     = 0.0f;
++            float c2     = 0.0f;
++
++            if (alpha1 != 0.0f || alpha2 != 0.0f) {
++                if (mode == GGML_CLAMP_STEER_LINEAR_ADD) {
++                    active = true;
++                    c1     = alpha1;
++                    c2     = alpha2;
++                } else {
++                    float dot1 = 0.0f;
++                    float dot2 = 0.0f;
++                    for (int64_t i00 = 0; i00 < ne00; ++i00) {
++                        const float xv = x[i00];
++                        dot1 += xv * r1[i00];
++                        dot2 += xv * r2[i00];
++                    }
++                    switch (mode) {
++                        case GGML_CLAMP_STEER_JOINT_SUB:
++                            if (dot1 > tau1) {
++                                const float w        = tau2 > 1e-4f ? tau2 : 1e-4f;
++                                const float raw_ramp = (dot1 - tau1) / w;
++                                const float ramp     = raw_ramp < 1.0f ? raw_ramp : 1.0f;
++                                c1     = -alpha1 * ramp * dot1;
++                                c2     = -alpha2 * ramp * dot2;
++                                active = (c1 != 0.0f || c2 != 0.0f);
++                            }
++                            break;
++                        case GGML_CLAMP_STEER_LINEAR_SUB:
++                            c1     = -alpha1 * dot1;
++                            c2     = -alpha2 * dot2;
++                            active = (c1 != 0.0f || c2 != 0.0f);
++                            break;
++                        case GGML_CLAMP_STEER_CLAMP_SUB:
++                            if (dot1 > tau1) { c1 = -alpha1 * (dot1 - tau1); }
++                            if (dot2 > tau2) { c2 = -alpha2 * (dot2 - tau2); }
++                            active = (c1 != 0.0f || c2 != 0.0f);
++                            break;
++                        case GGML_CLAMP_STEER_CLAMP_ADD:
++                            if (dot1 > tau1) { c1 = alpha1; }
++                            if (dot2 > tau2) { c2 = alpha2; }
++                            active = (c1 != 0.0f || c2 != 0.0f);
++                            break;
++                        default:
++                            GGML_ABORT("invalid clamp_steer mode");
++                    }
++                }
++            }
++
++            if (!active) {
++                if (y != x) {
++                    memcpy(y, x, (size_t) ne00 * sizeof(float));
++                }
++                continue;
++            }
++
++            for (int64_t i00 = 0; i00 < ne00; ++i00) {
++                y[i00] = x[i00] + c1 * r1[i00] + c2 * r2[i00];
++            }
++            continue;
++        }
++
 +        bool  active = false;
 +        float scale  = 0.0f;
 +
-+        if (alpha != 0.0f) {
++        if (alpha1 != 0.0f) {
 +            if (mode == GGML_CLAMP_STEER_LINEAR_ADD) {
 +                active = true;
-+                scale  = alpha;
++                scale  = alpha1;
 +            } else {
 +                float dot = 0.0f;
 +                for (int64_t i00 = 0; i00 < ne00; ++i00) {
-+                    dot += x[i00] * r[i00];
++                    dot += x[i00] * r1[i00];
 +                }
 +
 +                switch (mode) {
 +                    case GGML_CLAMP_STEER_CLAMP_SUB:
-+                        if (dot > tau) {
++                        if (dot > tau1) {
 +                            active = true;
-+                            scale  = -alpha * (dot - tau);
++                            scale  = -alpha1 * (dot - tau1);
 +                        }
 +                        break;
 +                    case GGML_CLAMP_STEER_CLAMP_ADD:
-+                        if (dot > tau) {
++                        if (dot > tau1) {
 +                            active = true;
-+                            scale  = alpha * (dot - tau);
++                            scale  = alpha1;
 +                        }
 +                        break;
 +                    case GGML_CLAMP_STEER_LINEAR_SUB:
 +                        active = true;
-+                        scale  = -alpha * dot;
++                        scale  = -alpha1 * dot;
++                        break;
++                    case GGML_CLAMP_STEER_JOINT_SUB:
++                        if (dot > tau1) {
++                            const float w        = tau2 > 1e-4f ? tau2 : 1e-4f;
++                            const float raw_ramp = (dot - tau1) / w;
++                            const float ramp     = raw_ramp < 1.0f ? raw_ramp : 1.0f;
++                            active = true;
++                            scale  = -alpha1 * ramp * dot;
++                        }
 +                        break;
 +                    default:
 +                        GGML_ABORT("invalid clamp_steer mode");
@@ -621,7 +816,7 @@ index d01b6c1..644c698 100644
 +        }
 +
 +        for (int64_t i00 = 0; i00 < ne00; ++i00) {
-+            y[i00] = x[i00] + scale * r[i00];
++            y[i00] = x[i00] + scale * r1[i00];
 +        }
 +    }
 +}
@@ -639,10 +834,10 @@ index 22017df..0af59e8 100644
  void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/clamp-steer.cu b/ggml/src/ggml-cuda/clamp-steer.cu
 new file mode 100644
-index 0000000..8fc1ad1
+index 0000000..9b24c81
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/clamp-steer.cu
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,238 @@
 +#include "clamp-steer.cuh"
 +
 +template <int block_size>
@@ -661,6 +856,7 @@ index 0000000..8fc1ad1
 +        const int64_t stride_d_sample,
 +        const float   alpha,
 +        const float   tau,
++        const float   tau2,
 +        const int32_t mode) {
 +    const int row = blockIdx.x;
 +    const int tid = threadIdx.x;
@@ -694,11 +890,18 @@ index 0000000..8fc1ad1
 +                    } else if (mode == GGML_CLAMP_STEER_CLAMP_ADD) {
 +                        if (sum > tau) {
 +                            active = true;
-+                            scale  = alpha * (sum - tau);
++                            scale  = alpha;
 +                        }
 +                    } else if (mode == GGML_CLAMP_STEER_LINEAR_SUB) {
 +                        active = true;
 +                        scale  = -alpha * sum;
++                    } else if (mode == GGML_CLAMP_STEER_JOINT_SUB) {
++                        if (sum > tau) {
++                            const float w    = tau2 > 1e-4f ? tau2 : 1e-4f;
++                            const float ramp = fminf(1.0f, (sum - tau) / w);
++                            active = true;
++                            scale  = -alpha * ramp * sum;
++                        }
 +                    }
 +                }
 +            }
@@ -722,6 +925,100 @@ index 0000000..8fc1ad1
 +    }
 +}
 +
++template <int block_size>
++static __global__ void clamp_steer_r2_f32(
++        const float * x,
++        const float * r1,
++        const float * r2,
++        float       * dst,
++        const int     ncols,
++        const int     nchannels,
++        const int     nsamples,
++        const int64_t stride_x_row,
++        const int64_t stride_x_channel,
++        const int64_t stride_x_sample,
++        const int64_t stride_d_row,
++        const int64_t stride_d_channel,
++        const int64_t stride_d_sample,
++        const float   alpha1,
++        const float   alpha2,
++        const float   tau1,
++        const float   tau2,
++        const int32_t mode) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    __shared__ float s_sum1[32];
++    __shared__ float s_sum2[32];
++
++    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
++        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
++            const float * xc   = x   + sample * stride_x_sample + channel * stride_x_channel + row * stride_x_row;
++            float       * dstc = dst + sample * stride_d_sample + channel * stride_d_channel + row * stride_d_row;
++
++            bool  active = false;
++            float c1     = 0.0f;
++            float c2     = 0.0f;
++
++            if (alpha1 != 0.0f || alpha2 != 0.0f) {
++                if (mode == GGML_CLAMP_STEER_LINEAR_ADD) {
++                    active = true;
++                    c1     = alpha1;
++                    c2     = alpha2;
++                } else {
++                    float sum1 = 0.0f;
++                    float sum2 = 0.0f;
++                    for (int col = tid; col < ncols; col += block_size) {
++                        const float xv = xc[col];
++                        sum1 += xv * r1[col];
++                        sum2 += xv * r2[col];
++                    }
++                    sum1 = block_reduce<block_reduce_method::SUM, block_size>(sum1, s_sum1);
++                    sum2 = block_reduce<block_reduce_method::SUM, block_size>(sum2, s_sum2);
++
++                    if (mode == GGML_CLAMP_STEER_JOINT_SUB) {
++                        if (sum1 > tau1) {
++                            const float w    = tau2 > 1e-4f ? tau2 : 1e-4f;
++                            const float ramp = fminf(1.0f, (sum1 - tau1) / w);
++                            c1     = -alpha1 * ramp * sum1;
++                            c2     = -alpha2 * ramp * sum2;
++                            active = (c1 != 0.0f || c2 != 0.0f);
++                        }
++                    } else if (mode == GGML_CLAMP_STEER_LINEAR_SUB) {
++                        c1     = -alpha1 * sum1;
++                        c2     = -alpha2 * sum2;
++                        active = (c1 != 0.0f || c2 != 0.0f);
++                    } else if (mode == GGML_CLAMP_STEER_CLAMP_SUB) {
++                        if (sum1 > tau1) { c1 = -alpha1 * (sum1 - tau1); }
++                        if (sum2 > tau2) { c2 = -alpha2 * (sum2 - tau2); }
++                        active = (c1 != 0.0f || c2 != 0.0f);
++                    } else if (mode == GGML_CLAMP_STEER_CLAMP_ADD) {
++                        if (sum1 > tau1) { c1 = alpha1; }
++                        if (sum2 > tau2) { c2 = alpha2; }
++                        active = (c1 != 0.0f || c2 != 0.0f);
++                    }
++                }
++            }
++
++            if (!active) {
++                if (dstc != xc) {
++                    for (int col = tid; col < ncols; col += block_size) {
++                        dstc[col] = xc[col];
++                    }
++                }
++            } else {
++                for (int col = tid; col < ncols; col += block_size) {
++                    dstc[col] = xc[col] + c1 * r1[col] + c2 * r2[col];
++                }
++            }
++
++            if constexpr (block_size > WARP_SIZE) {
++                __syncthreads();
++            }
++        }
++    }
++}
++
 +void ggml_cuda_op_clamp_steer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    const ggml_tensor * src0 = dst->src[0];
 +    const ggml_tensor * src1 = dst->src[1];
@@ -732,11 +1029,13 @@ index 0000000..8fc1ad1
 +    GGML_ASSERT(src0->nb[0] == sizeof(float));
 +    GGML_ASSERT(dst->nb[0]  == sizeof(float));
 +    GGML_ASSERT(ggml_is_contiguous(src1));
-+    GGML_ASSERT(src1->ne[0] == src0->ne[0]);
++    GGML_ASSERT(src1->ne[0] == src0->ne[0] && (src1->ne[1] == 1 || src1->ne[1] == 2));
 +
-+    const float   alpha = ggml_get_op_params_f32(dst, 0);
-+    const float   tau   = ggml_get_op_params_f32(dst, 1);
-+    const int32_t mode  = ggml_get_op_params_i32(dst, 2);
++    const float   alpha1 = ggml_get_op_params_f32(dst, 0);
++    const float   tau1   = ggml_get_op_params_f32(dst, 1);
++    const int32_t mode   = ggml_get_op_params_i32(dst, 2);
++    const float   alpha2 = ggml_get_op_params_f32(dst, 3);
++    const float   tau2   = ggml_get_op_params_f32(dst, 4);
 +
 +    const int ncols     = (int) src0->ne[0];
 +    const int nrows     = (int) src0->ne[1];
@@ -755,14 +1054,27 @@ index 0000000..8fc1ad1
 +    constexpr int block_size = 256;
 +    const dim3 block_dims(block_size, 1, 1);
 +
-+    clamp_steer_f32<block_size><<<blocks_num, block_dims, 0, ctx.stream()>>>(
-+        (const float *) src0->data,
-+        (const float *) src1->data,
-+        (float *)       dst->data,
-+        ncols, nchannels, nsamples,
-+        stride_x_row, stride_x_channel, stride_x_sample,
-+        stride_d_row, stride_d_channel, stride_d_sample,
-+        alpha, tau, mode);
++    if (src1->ne[1] == 2) {
++        const float * r1 = (const float *) src1->data;
++        const float * r2 = r1 + ncols;
++        clamp_steer_r2_f32<block_size><<<blocks_num, block_dims, 0, ctx.stream()>>>(
++            (const float *) src0->data,
++            r1, r2,
++            (float *)       dst->data,
++            ncols, nchannels, nsamples,
++            stride_x_row, stride_x_channel, stride_x_sample,
++            stride_d_row, stride_d_channel, stride_d_sample,
++            alpha1, alpha2, tau1, tau2, mode);
++    } else {
++        clamp_steer_f32<block_size><<<blocks_num, block_dims, 0, ctx.stream()>>>(
++            (const float *) src0->data,
++            (const float *) src1->data,
++            (float *)       dst->data,
++            ncols, nchannels, nsamples,
++            stride_x_row, stride_x_channel, stride_x_sample,
++            stride_d_row, stride_d_channel, stride_d_sample,
++            alpha1, tau1, tau2, mode);
++    }
 +}
 diff --git a/ggml/src/ggml-cuda/clamp-steer.cuh b/ggml/src/ggml-cuda/clamp-steer.cuh
 new file mode 100644
@@ -795,7 +1107,7 @@ index 8bae601..1c9d8cc 100644
          default:
              return false;
      }
-@@ -4647,6 +4651,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+@@ -4647,6 +4651,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
              return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
          case GGML_OP_TOP_K_MASK:
              return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
@@ -805,7 +1117,8 @@ index 8bae601..1c9d8cc 100644
 +                   op->src[1]->type == GGML_TYPE_F32 &&
 +                   op->src[0]->nb[0] == sizeof(float) &&
 +                   op->nb[0] == sizeof(float) &&
-+                   ggml_is_contiguous(op->src[1]);
++                   ggml_is_contiguous(op->src[1]) &&
++                   (op->src[1]->ne[1] == 1 || op->src[1]->ne[1] == 2);
          case GGML_OP_SLEEP:
  #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
              return false;
@@ -847,7 +1160,7 @@ index 7da6637..83544ad 100644
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -6814,6 +6816,56 @@ struct ggml_tensor * ggml_top_k_mask(
+@@ -6814,6 +6816,84 @@ struct ggml_tensor * ggml_top_k_mask(
      return result;
  }
  
@@ -857,22 +1170,26 @@ index 7da6637..83544ad 100644
 +        struct ggml_context * ctx,
 +        struct ggml_tensor  * a,
 +        struct ggml_tensor  * b,
-+                      float   alpha,
-+                      float   tau,
++                      float   alpha1,
++                      float   alpha2,
++                      float   tau1,
++                      float   tau2,
 +                    int32_t   mode,
 +                       bool   inplace) {
 +    GGML_ASSERT(a->type == GGML_TYPE_F32);
 +    GGML_ASSERT(b->type == GGML_TYPE_F32);
 +    GGML_ASSERT(a->nb[0] == sizeof(float));
 +    GGML_ASSERT(ggml_is_contiguous(b));
-+    GGML_ASSERT(b->ne[0] == a->ne[0] && b->ne[1] == 1 && b->ne[2] == 1 && b->ne[3] == 1);
-+    GGML_ASSERT(mode >= GGML_CLAMP_STEER_CLAMP_SUB && mode <= GGML_CLAMP_STEER_LINEAR_ADD);
++    GGML_ASSERT(b->ne[0] == a->ne[0] && (b->ne[1] == 1 || b->ne[1] == 2) && b->ne[2] == 1 && b->ne[3] == 1);
++    GGML_ASSERT(mode >= GGML_CLAMP_STEER_CLAMP_SUB && mode <= GGML_CLAMP_STEER_JOINT_SUB);
 +
 +    struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 +
-+    ggml_set_op_params_f32(result, 0, alpha);
-+    ggml_set_op_params_f32(result, 1, tau);
++    ggml_set_op_params_f32(result, 0, alpha1);
++    ggml_set_op_params_f32(result, 1, tau1);
 +    ggml_set_op_params_i32(result, 2, mode);
++    ggml_set_op_params_f32(result, 3, alpha2);
++    ggml_set_op_params_f32(result, 4, tau2);
 +
 +    result->op     = GGML_OP_CLAMP_STEER;
 +    result->src[0] = a;
@@ -888,7 +1205,7 @@ index 7da6637..83544ad 100644
 +                      float   alpha,
 +                      float   tau,
 +                    int32_t   mode) {
-+    return ggml_clamp_steer_impl(ctx, a, b, alpha, tau, mode, false);
++    return ggml_clamp_steer_impl(ctx, a, b, alpha, alpha, tau, 0.0f, mode, false);
 +}
 +
 +struct ggml_tensor * ggml_clamp_steer_inplace(
@@ -898,7 +1215,31 @@ index 7da6637..83544ad 100644
 +                      float   alpha,
 +                      float   tau,
 +                    int32_t   mode) {
-+    return ggml_clamp_steer_impl(ctx, a, b, alpha, tau, mode, true);
++    return ggml_clamp_steer_impl(ctx, a, b, alpha, alpha, tau, 0.0f, mode, true);
++}
++
++struct ggml_tensor * ggml_clamp_steer_r2(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * b,
++                      float   alpha1,
++                      float   alpha2,
++                      float   tau1,
++                      float   tau2,
++                    int32_t   mode) {
++    return ggml_clamp_steer_impl(ctx, a, b, alpha1, alpha2, tau1, tau2, mode, false);
++}
++
++struct ggml_tensor * ggml_clamp_steer_r2_inplace(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * b,
++                      float   alpha1,
++                      float   alpha2,
++                      float   tau1,
++                      float   tau2,
++                    int32_t   mode) {
++    return ggml_clamp_steer_impl(ctx, a, b, alpha1, alpha2, tau1, tau2, mode, true);
 +}
 +
  ////////////////////////////////////////////////////////////////////////////////
@@ -908,7 +1249,7 @@ diff --git a/include/llama.h b/include/llama.h
 index 9cc17a8..81bd50f 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -773,6 +773,33 @@ extern "C" {
+@@ -773,6 +773,58 @@ extern "C" {
                           int32_t   il_start,
                           int32_t   il_end);
  
@@ -918,6 +1259,7 @@ index 9cc17a8..81bd50f 100644
 +        LLAMA_CVEC_MODE_CLAMP_ADD   = 2,
 +        LLAMA_CVEC_MODE_LINEAR_SUB  = 3,
 +        LLAMA_CVEC_MODE_LINEAR_ADD  = 4,
++        LLAMA_CVEC_MODE_JOINT_SUB   = 5,
 +    };
 +
 +    // Apply a conditional clamped steering / directional projection vector.
@@ -939,6 +1281,30 @@ index 9cc17a8..81bd50f 100644
 +                   const uint8_t * layer_mask,
 +                          size_t   layer_mask_len);
 +
++    // Apply a rank-2 (.svec v2) conditional steering / joint-sub adapter.
++    // data1 and data2 point to n_embd x n_layer buffers of orthonormal per-layer vectors.
++    LLAMA_API int32_t llama_set_adapter_cvec_steer_r2(
++            struct llama_context * ctx,
++                     const float * data1,
++                          size_t   len1,
++                     const float * data2,
++                          size_t   len2,
++                         int32_t   n_embd,
++                         int32_t   il_start,
++                         int32_t   il_end,
++            enum llama_cvec_mode   mode,
++                           float   alpha,
++                     const float * tau1,
++                          size_t   tau1_len,
++                     const float * tau2,
++                          size_t   tau2_len,
++                     const float * alpha1_scale,
++                          size_t   alpha1_scale_len,
++                     const float * alpha2_scale,
++                          size_t   alpha2_scale_len,
++                   const uint8_t * layer_mask,
++                          size_t   layer_mask_len);
++
      //
      // Memory
      //
@@ -946,7 +1312,7 @@ diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
 index 824601e..20a2f58 100644
 --- a/src/llama-adapter.cpp
 +++ b/src/llama-adapter.cpp
-@@ -18,16 +18,32 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
+@@ -18,16 +18,38 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
          return nullptr;
      }
  
@@ -974,15 +1340,21 @@ index 824601e..20a2f58 100644
      }
  
 -    return cur;
-+    const float eff_alpha = alpha * ((size_t) il < alpha_scale.size() ? alpha_scale[il] : 1.0f);
-+    const float eff_tau   = (size_t) il < tau.size() ? tau[il] : 0.0f;
-+    const int32_t op_mode = (int32_t) mode - 1;
++    const float eff_alpha1 = alpha * ((size_t) il < alpha_scale.size() ? alpha_scale[il] : 1.0f);
++    const float eff_tau1   = (size_t) il < tau.size() ? tau[il] : 0.0f;
++    const int32_t op_mode  = (int32_t) mode - 1;
 +
-+    return ggml_clamp_steer(ctx, cur, layer_dir, eff_alpha, eff_tau, op_mode);
++    if (rank == 2) {
++        const float eff_alpha2 = alpha * ((size_t) il < alpha2_scale.size() ? alpha2_scale[il] : 1.0f);
++        const float eff_tau2   = (size_t) il < tau2.size() ? tau2[il] : 0.0f;
++        return ggml_clamp_steer_r2(ctx, cur, layer_dir, eff_alpha1, eff_alpha2, eff_tau1, eff_tau2, op_mode);
++    }
++
++    return ggml_clamp_steer(ctx, cur, layer_dir, eff_alpha1, eff_tau1, op_mode);
  }
  
  bool llama_adapter_cvec::init(const llama_model & model) {
-@@ -64,8 +80,7 @@ bool llama_adapter_cvec::init(const llama_model & model) {
+@@ -64,8 +86,7 @@ bool llama_adapter_cvec::init(const llama_model & model) {
  
      // make tensors
      tensors.reserve(hparams.n_layer());
@@ -992,19 +1364,32 @@ index 824601e..20a2f58 100644
          ggml_backend_buffer_type_t buft = model.select_buft(il);
          ggml_context * ctx = ctx_for_buft(buft);
          if (!ctx) {
-@@ -122,6 +137,11 @@ bool llama_adapter_cvec::apply(
+@@ -122,6 +143,24 @@ bool llama_adapter_cvec::apply(
  
      layer_start = il_start;
      layer_end   = il_end;
 +    mode        = LLAMA_CVEC_MODE_ADD;
 +    alpha       = 1.0f;
++    rank        = 1;
 +    tau.clear();
++    tau2.clear();
 +    alpha_scale.clear();
++    alpha2_scale.clear();
 +    layer_mask.clear();
++    if (allocated_rank == 2) {
++        tensors.clear();
++        bufs.clear();
++        ctxs.clear();
++        allocated_rank = 0;
++        if (!init(model)) {
++            return false;
++        }
++        allocated_rank = 1;
++    }
  
      for (size_t il = 1; il < hparams.n_layer(); il++) {
          assert(tensors[il] != nullptr);
-@@ -135,6 +155,83 @@ bool llama_adapter_cvec::apply(
+@@ -135,6 +174,245 @@ bool llama_adapter_cvec::apply(
      return true;
  }
  
@@ -1038,21 +1423,29 @@ index 824601e..20a2f58 100644
 +        return false;
 +    }
 +
-+    if (steer_mode < LLAMA_CVEC_MODE_ADD || steer_mode > LLAMA_CVEC_MODE_LINEAR_ADD) {
++    if (steer_mode < LLAMA_CVEC_MODE_ADD || steer_mode > LLAMA_CVEC_MODE_JOINT_SUB) {
 +        LLAMA_LOG_ERROR("%s: invalid steering mode %d\n", __func__, (int) steer_mode);
 +        return false;
 +    }
 +
-+    if (tensors.empty()) {
++    if (tensors.empty() || allocated_rank == 2) {
++        tensors.clear();
++        bufs.clear();
++        ctxs.clear();
++        allocated_rank = 0;
 +        if (!init(model)) {
 +            return false;
 +        }
++        allocated_rank = 1;
 +    }
 +
 +    layer_start = il_start;
 +    layer_end   = il_end;
 +    mode        = steer_mode;
 +    alpha       = steer_alpha;
++    rank        = 1;
++    tau2.clear();
++    alpha2_scale.clear();
 +
 +    tau.assign(hparams.n_layer(), 0.0f);
 +    if (steer_tau != nullptr) {
@@ -1085,6 +1478,160 @@ index 824601e..20a2f58 100644
 +    return true;
 +}
 +
++bool llama_adapter_cvec::init_r2(const llama_model & model) {
++    const auto & hparams = model.hparams;
++
++    tensors.clear();
++    bufs.clear();
++    ctxs.clear();
++    allocated_rank = 0;
++
++    std::vector<std::pair<ggml_backend_buffer_type_t, ggml_context *>> ctx_map;
++    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
++        for (const auto & kv : ctx_map) {
++            if (kv.first == buft) {
++                return kv.second;
++            }
++        }
++        struct ggml_init_params params = {
++            /*.mem_size   =*/ (hparams.n_layer() + 1) * ggml_tensor_overhead(),
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context * ctx = ggml_init(params);
++        if (!ctx) {
++            return nullptr;
++        }
++        ctx_map.emplace_back(buft, ctx);
++        ctxs.emplace_back(ctx);
++        return ctx;
++    };
++
++    tensors.reserve(hparams.n_layer());
++    for (size_t il = 0; il < hparams.n_layer(); il++) {
++        ggml_backend_buffer_type_t buft = model.select_buft(il);
++        ggml_context * ctx = ctx_for_buft(buft);
++        if (!ctx) {
++            LLAMA_LOG_ERROR("%s: failed to allocate context for rank-2 steering vector\n", __func__);
++            return false;
++        }
++        ggml_tensor * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.n_embd, 2);
++        tensors.push_back(tensor);
++    }
++
++    bufs.reserve(ctx_map.size());
++    for (const auto & kv : ctx_map) {
++        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(kv.second, kv.first);
++        if (!buf) {
++            LLAMA_LOG_ERROR("%s: failed to allocate buffer for rank-2 steering vector\n", __func__);
++            return false;
++        }
++        bufs.emplace_back(buf);
++    }
++
++    allocated_rank = 2;
++    return true;
++}
++
++bool llama_adapter_cvec::apply_steer_r2(
++        const llama_model & model,
++        const float * data1,
++        size_t len1,
++        const float * data2,
++        size_t len2,
++        int32_t n_embd,
++        int32_t il_start,
++        int32_t il_end,
++        llama_cvec_mode steer_mode,
++        float steer_alpha,
++        const float * steer_tau1,
++        size_t steer_tau1_len,
++        const float * steer_tau2,
++        size_t steer_tau2_len,
++        const float * steer_alpha1_scale,
++        size_t steer_alpha1_scale_len,
++        const float * steer_alpha2_scale,
++        size_t steer_alpha2_scale_len,
++        const uint8_t * steer_layer_mask,
++        size_t steer_layer_mask_len) {
++    const auto & hparams = model.hparams;
++
++    if (data1 == nullptr || data2 == nullptr) {
++        layer_start = -1;
++        layer_end   = -1;
++        mode        = LLAMA_CVEC_MODE_ADD;
++        rank        = 1;
++        layer_mask.clear();
++        return true;
++    }
++
++    if (n_embd != (int) hparams.n_embd) {
++        LLAMA_LOG_ERROR("%s: rank-2 steering vector n_embd does not match model\n", __func__);
++        return false;
++    }
++
++    if (steer_mode < LLAMA_CVEC_MODE_ADD || steer_mode > LLAMA_CVEC_MODE_JOINT_SUB) {
++        LLAMA_LOG_ERROR("%s: invalid steering mode %d\n", __func__, (int) steer_mode);
++        return false;
++    }
++
++    if (tensors.empty() || allocated_rank != 2) {
++        if (!init_r2(model)) {
++            return false;
++        }
++    }
++
++    layer_start = il_start;
++    layer_end   = il_end;
++    mode        = steer_mode;
++    alpha       = steer_alpha;
++    rank        = 2;
++
++    tau.assign(hparams.n_layer(), 0.0f);
++    if (steer_tau1 != nullptr) {
++        const size_t n = std::min(steer_tau1_len, (size_t) hparams.n_layer());
++        std::memcpy(tau.data(), steer_tau1, n * sizeof(float));
++    }
++
++    tau2.assign(hparams.n_layer(), 0.0f);
++    if (steer_tau2 != nullptr) {
++        const size_t n = std::min(steer_tau2_len, (size_t) hparams.n_layer());
++        std::memcpy(tau2.data(), steer_tau2, n * sizeof(float));
++    }
++
++    alpha_scale.assign(hparams.n_layer(), 1.0f);
++    if (steer_alpha1_scale != nullptr) {
++        const size_t n = std::min(steer_alpha1_scale_len, (size_t) hparams.n_layer());
++        std::memcpy(alpha_scale.data(), steer_alpha1_scale, n * sizeof(float));
++    }
++
++    alpha2_scale.assign(hparams.n_layer(), 1.0f);
++    if (steer_alpha2_scale != nullptr) {
++        const size_t n = std::min(steer_alpha2_scale_len, (size_t) hparams.n_layer());
++        std::memcpy(alpha2_scale.data(), steer_alpha2_scale, n * sizeof(float));
++    }
++
++    layer_mask.clear();
++    if (steer_layer_mask != nullptr && steer_layer_mask_len > 0) {
++        layer_mask.assign(hparams.n_layer(), 0);
++        const size_t n = std::min(steer_layer_mask_len, (size_t) hparams.n_layer());
++        std::memcpy(layer_mask.data(), steer_layer_mask, n);
++    }
++
++    std::vector<float> packed((size_t) n_embd * 2u, 0.0f);
++    for (size_t il = 0; il < hparams.n_layer(); il++) {
++        assert(tensors[il] != nullptr);
++        const size_t off = (size_t) n_embd * il;
++        if (off + (size_t) n_embd <= len1 && off + (size_t) n_embd <= len2) {
++            std::memcpy(packed.data(), data1 + off, (size_t) n_embd * sizeof(float));
++            std::memcpy(packed.data() + (size_t) n_embd, data2 + off, (size_t) n_embd * sizeof(float));
++            ggml_backend_tensor_set(tensors[il], packed.data(), 0, packed.size() * sizeof(float));
++        }
++    }
++
++    return true;
++}
++
  // lora
  
  llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
@@ -1092,7 +1639,7 @@ diff --git a/src/llama-adapter.h b/src/llama-adapter.h
 index f0b1e50..f11ecb0 100644
 --- a/src/llama-adapter.h
 +++ b/src/llama-adapter.h
-@@ -27,12 +27,35 @@ struct llama_adapter_cvec {
+@@ -27,12 +27,62 @@ struct llama_adapter_cvec {
              int32_t il_start,
              int32_t il_end);
  
@@ -1112,17 +1659,44 @@ index f0b1e50..f11ecb0 100644
 +            const uint8_t * layer_mask,
 +            size_t layer_mask_len);
 +
++    bool apply_steer_r2(
++            const llama_model & model,
++            const float * data1,
++            size_t len1,
++            const float * data2,
++            size_t len2,
++            int32_t n_embd,
++            int32_t il_start,
++            int32_t il_end,
++            llama_cvec_mode mode,
++            float alpha,
++            const float * tau1,
++            size_t tau1_len,
++            const float * tau2,
++            size_t tau2_len,
++            const float * alpha1_scale,
++            size_t alpha1_scale_len,
++            const float * alpha2_scale,
++            size_t alpha2_scale_len,
++            const uint8_t * layer_mask,
++            size_t layer_mask_len);
++
  private:
      bool init(const llama_model & model);
++    bool init_r2(const llama_model & model);
  
      int32_t layer_start = -1;
      int32_t layer_end   = -1;
  
-+    llama_cvec_mode mode  = LLAMA_CVEC_MODE_ADD;
-+    float           alpha = 1.0f;
++    llama_cvec_mode mode           = LLAMA_CVEC_MODE_ADD;
++    float           alpha          = 1.0f;
++    int32_t         rank           = 1;
++    int32_t         allocated_rank = 0;
 +
 +    std::vector<float>   tau;
++    std::vector<float>   tau2;
 +    std::vector<float>   alpha_scale;
++    std::vector<float>   alpha2_scale;
 +    std::vector<uint8_t> layer_mask;
 +
      std::vector<ggml_context_ptr> ctxs;
@@ -1132,7 +1706,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index 35308bf..8ef8fa8 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -1824,6 +1824,32 @@ bool llama_context::set_adapter_cvec(
+@@ -1824,6 +1824,66 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -1162,10 +1736,44 @@ index 35308bf..8ef8fa8 100644
 +    return res;
 +}
 +
++bool llama_context::set_adapter_cvec_steer_r2(
++            const float * data1,
++                 size_t   len1,
++            const float * data2,
++                 size_t   len2,
++                int32_t   n_embd,
++                int32_t   il_start,
++                int32_t   il_end,
++        llama_cvec_mode   mode,
++                  float   alpha,
++            const float * tau1,
++                 size_t   tau1_len,
++            const float * tau2,
++                 size_t   tau2_len,
++            const float * alpha1_scale,
++                 size_t   alpha1_scale_len,
++            const float * alpha2_scale,
++                 size_t   alpha2_scale_len,
++          const uint8_t * layer_mask,
++                 size_t   layer_mask_len) {
++    LLAMA_LOG_DEBUG("%s: il_start = %d, il_end = %d, mode = %d, alpha = %.3f (rank=2)\n",
++            __func__, il_start, il_end, (int) mode, alpha);
++
++    bool res = cvec->apply_steer_r2(
++            model, data1, len1, data2, len2, n_embd, il_start, il_end,
++            mode, alpha, tau1, tau1_len, tau2, tau2_len,
++            alpha1_scale, alpha1_scale_len, alpha2_scale, alpha2_scale_len,
++            layer_mask, layer_mask_len);
++
++    sched_need_reserve = true;
++
++    return res;
++}
++
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-@@ -4863,6 +4889,28 @@ int32_t llama_set_adapter_cvec(
+@@ -4863,6 +4923,58 @@ int32_t llama_set_adapter_cvec(
      return res ? 0 : -1;
  }
  
@@ -1191,6 +1799,36 @@ index 35308bf..8ef8fa8 100644
 +    return res ? 0 : -1;
 +}
 +
++int32_t llama_set_adapter_cvec_steer_r2(
++        llama_context * ctx,
++          const float * data1,
++               size_t   len1,
++          const float * data2,
++               size_t   len2,
++              int32_t   n_embd,
++              int32_t   il_start,
++              int32_t   il_end,
++      llama_cvec_mode   mode,
++                float   alpha,
++          const float * tau1,
++               size_t   tau1_len,
++          const float * tau2,
++               size_t   tau2_len,
++          const float * alpha1_scale,
++               size_t   alpha1_scale_len,
++          const float * alpha2_scale,
++               size_t   alpha2_scale_len,
++        const uint8_t * layer_mask,
++               size_t   layer_mask_len) {
++    bool res = ctx->set_adapter_cvec_steer_r2(
++            data1, len1, data2, len2, n_embd, il_start, il_end,
++            mode, alpha, tau1, tau1_len, tau2, tau2_len,
++            alpha1_scale, alpha1_scale_len, alpha2_scale, alpha2_scale_len,
++            layer_mask, layer_mask_len);
++
++    return res ? 0 : -1;
++}
++
  //
  // memory
  //
@@ -1198,7 +1836,7 @@ diff --git a/src/llama-context.h b/src/llama-context.h
 index 3e3921c..b830ad9 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -150,6 +150,21 @@ struct llama_context {
+@@ -150,6 +150,42 @@ struct llama_context {
                  int32_t   il_start,
                  int32_t   il_end);
  
@@ -1217,6 +1855,27 @@ index 3e3921c..b830ad9 100644
 +          const uint8_t * layer_mask,
 +                 size_t   layer_mask_len);
 +
++    bool set_adapter_cvec_steer_r2(
++            const float * data1,
++                 size_t   len1,
++            const float * data2,
++                 size_t   len2,
++                int32_t   n_embd,
++                int32_t   il_start,
++                int32_t   il_end,
++        llama_cvec_mode   mode,
++                  float   alpha,
++            const float * tau1,
++                 size_t   tau1_len,
++            const float * tau2,
++                 size_t   tau2_len,
++            const float * alpha1_scale,
++                 size_t   alpha1_scale_len,
++            const float * alpha2_scale,
++                 size_t   alpha2_scale_len,
++          const uint8_t * layer_mask,
++                 size_t   layer_mask_len);
++
      // process a single ubatch with a specific graph type
      // if memory_context is provided, it will be applied first to the context's memory
      // ret contains the status of the graph computation
@@ -1224,7 +1883,7 @@ diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
 index ec61bb6..6b49410 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
-@@ -11221,6 +11221,73 @@ struct test_lightning_indexer : public test_case {
+@@ -11221,6 +11221,105 @@ struct test_lightning_indexer : public test_case {
      }
  };
  
@@ -1235,17 +1894,20 @@ index ec61bb6..6b49410 100644
 +    const float   tau;
 +    const int32_t mode;
 +    const bool    inplace;
++    const int32_t rank;
++    const float   alpha2;
++    const float   tau2;
 +
 +    std::string vars() override {
-+        return VARS_TO_STR5(ne, alpha, tau, mode, inplace);
++        return VARS_TO_STR5(ne, alpha, tau, mode, inplace) + "," + VARS_TO_STR3(rank, alpha2, tau2);
 +    }
 +
 +    double max_err() override {
-+        // When guaranteed inactive (alpha == 0 or s <= tau for clamped modes), output must be bit-exact
-+        if (alpha == 0.0f) {
++        // When guaranteed inactive (alpha == 0 or s <= tau for clamped/joint modes), output must be bit-exact
++        if (alpha == 0.0f && (rank == 1 || alpha2 == 0.0f)) {
 +            return 0.0;
 +        }
-+        if ((mode == GGML_CLAMP_STEER_CLAMP_SUB || mode == GGML_CLAMP_STEER_CLAMP_ADD) && tau > 50.0f) {
++        if ((mode == GGML_CLAMP_STEER_CLAMP_SUB || mode == GGML_CLAMP_STEER_CLAMP_ADD || mode == GGML_CLAMP_STEER_JOINT_SUB) && tau > 50.0f) {
 +            return 0.0;
 +        }
 +        return 1e-4;
@@ -1256,19 +1918,31 @@ index ec61bb6..6b49410 100644
 +            float alpha = 1.0f,
 +            float tau = 0.0f,
 +            int32_t mode = GGML_CLAMP_STEER_CLAMP_SUB,
-+            bool inplace = false)
-+        : ne(ne), alpha(alpha), tau(tau), mode(mode), inplace(inplace) {}
++            bool inplace = false,
++            int32_t rank = 1,
++            float alpha2 = 1.0f,
++            float tau2 = 0.25f)
++        : ne(ne), alpha(alpha), tau(tau), mode(mode), inplace(inplace), rank(rank), alpha2(alpha2), tau2(tau2) {}
 +
 +    ggml_tensor * build_graph(ggml_context * ctx) override {
 +        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
 +        ggml_set_name(a, "a");
 +
-+        ggml_tensor * b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
++        ggml_tensor * b = (rank == 2)
++            ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], 2)
++            : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
 +        ggml_set_name(b, "b");
 +
-+        ggml_tensor * out = inplace
-+            ? ggml_clamp_steer_inplace(ctx, a, b, alpha, tau, mode)
-+            : ggml_clamp_steer(ctx, a, b, alpha, tau, mode);
++        ggml_tensor * out = nullptr;
++        if (rank == 2 || mode == GGML_CLAMP_STEER_JOINT_SUB) {
++            out = inplace
++                ? ggml_clamp_steer_r2_inplace(ctx, a, b, alpha, alpha2, tau, tau2, mode)
++                : ggml_clamp_steer_r2(ctx, a, b, alpha, alpha2, tau, tau2, mode);
++        } else {
++            out = inplace
++                ? ggml_clamp_steer_inplace(ctx, a, b, alpha, tau, mode)
++                : ggml_clamp_steer(ctx, a, b, alpha, tau, mode);
++        }
 +        ggml_set_name(out, "out");
 +
 +        return out;
@@ -1276,18 +1950,35 @@ index ec61bb6..6b49410 100644
 +
 +    void initialize_tensors(ggml_context * ctx) override {
 +        test_case::initialize_tensors(ctx);
-+        // normalize direction tensor b to unit length
++        // orthonormalize direction tensor b (unit norm for rank-1; FP64 Gram-Schmidt for rank-2)
 +        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
 +            if (strcmp(t->name, "b") == 0) {
 +                std::vector<float> buf(ggml_nelements(t));
 +                ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(float));
-+                double norm2 = 0.0;
-+                for (float v : buf) {
-+                    norm2 += (double) v * (double) v;
++                const size_t d = (size_t) ne[0];
++                double norm1_sq = 0.0;
++                for (size_t j = 0; j < d; j++) {
++                    norm1_sq += (double) buf[j] * (double) buf[j];
 +                }
-+                const float inv_norm = norm2 > 0.0 ? (float) (1.0 / std::sqrt(norm2)) : 1.0f;
-+                for (float & v : buf) {
-+                    v *= inv_norm;
++                const double inv1 = norm1_sq > 0.0 ? (1.0 / std::sqrt(norm1_sq)) : 1.0;
++                for (size_t j = 0; j < d; j++) {
++                    buf[j] = (float) ((double) buf[j] * inv1);
++                }
++                if (rank == 2 && buf.size() >= 2 * d) {
++                    double dot12 = 0.0;
++                    for (size_t j = 0; j < d; j++) {
++                        dot12 += (double) buf[d + j] * (double) buf[j];
++                    }
++                    double norm2_sq = 0.0;
++                    for (size_t j = 0; j < d; j++) {
++                        const double v = (double) buf[d + j] - dot12 * (double) buf[j];
++                        buf[d + j] = (float) v;
++                        norm2_sq += v * v;
++                    }
++                    const double inv2 = norm2_sq > 0.0 ? (1.0 / std::sqrt(norm2_sq)) : 1.0;
++                    for (size_t j = 0; j < d; j++) {
++                        buf[d + j] = (float) ((double) buf[d + j] * inv2);
++                    }
 +                }
 +                ggml_backend_tensor_set(t, buf.data(), 0, buf.size() * sizeof(float));
 +            }
@@ -1298,7 +1989,7 @@ index ec61bb6..6b49410 100644
  // GGML_OP_TOP_K_MASK
  struct test_top_k_mask : public test_case {
      const ggml_type type;
-@@ -12259,6 +12326,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12259,6 +12358,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
      }
  
@@ -1319,6 +2010,13 @@ index ec61bb6..6b49410 100644
 +    test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 1.0f, 100.0f, GGML_CLAMP_STEER_CLAMP_SUB, true));
 +    test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 1.0f, 100.0f, GGML_CLAMP_STEER_CLAMP_ADD, true));
 +    test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 0.0f, -100.0f, GGML_CLAMP_STEER_LINEAR_SUB, true));
++    // rank-2 joint-sub and linear-sub cases (active ramp, full trigger, and bit-exact inactive)
++    for (bool inplace : { false, true }) {
++        test_cases.emplace_back(new test_clamp_steer({ 256, 4, 1, 1 }, 1.0f, 0.25f, GGML_CLAMP_STEER_JOINT_SUB, inplace, 2, 1.0f, 0.5f));
++        test_cases.emplace_back(new test_clamp_steer({ 777, 5, 2, 1 }, 0.9f, -0.1f, GGML_CLAMP_STEER_JOINT_SUB, inplace, 2, 0.9f, 0.35f));
++        test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 1.0f, 0.0f, GGML_CLAMP_STEER_LINEAR_SUB, inplace, 2, 1.0f, 0.0f));
++    }
++    test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 1.0f, 100.0f, GGML_CLAMP_STEER_JOINT_SUB, true, 2, 1.0f, 0.5f));
 +
      // glu ops
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

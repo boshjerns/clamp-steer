@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
-import tempfile
 from typing import Sequence
 
 from .calibrate import calibrate_activations
@@ -13,10 +12,9 @@ from .extract import (
     extract_from_activations,
     extract_from_diff,
 )
-from .format import SteerVector, load_sdump, save_svec
+from .format import load_sdump, save_svec
 from .presets import load_heldout_coding, load_preset
 from .verify import (
-    format_verify_report,
     make_llama_cli_runner,
     verify_runners,
 )
@@ -44,8 +42,10 @@ def run_pipeline(
     from_diff: tuple[str | Path, str | Path] | None = None,
     mode: str | None = None,
     alpha: float | None = None,
+    rank: int = 1,
     safety_margin: float = 0.25,
     method: str = "zero-fp",
+    min_tau: float | None = None,
     min_auroc: float = 0.75,
     min_cohen_d: float = 0.0,
     layers: str | None = None,
@@ -61,8 +61,16 @@ def run_pipeline(
     heldout_coding = load_heldout_coding()
     cli_bin = resolve_llama_cli(llama_cli)
 
-    eff_mode = mode if mode is not None else str(preset["default_mode"])
-    eff_alpha = float(alpha) if alpha is not None else float(preset.get("default_alpha", 1.0))
+    eff_mode = (
+        mode
+        if mode is not None
+        else ("joint-sub" if rank == 2 else str(preset["default_mode"]))
+    )
+    eff_alpha = (
+        float(alpha)
+        if alpha is not None
+        else (1.0 if rank == 2 else float(preset.get("default_alpha", 1.0)))
+    )
 
     dumps_root = Path(save_dumps_dir) if save_dumps_dir else None
     if dumps_root is not None:
@@ -77,6 +85,7 @@ def run_pipeline(
             mode=eff_mode,
             layer_range=layers,
             alpha=eff_alpha,
+            rank=rank,
         )
     else:
         cal = preset["calibration"]
@@ -100,9 +109,10 @@ def run_pipeline(
             mode=eff_mode,
             layer_range=layers,
             alpha=eff_alpha,
+            rank=rank,
         )
 
-    # Step 2: Calibrate per-layer tau_l (0% normal FP) + orient signs + apply scaled alpha
+    # Step 2: Calibrate per-layer tau_l (0% normal FP) + orient/rotate + apply scaled alpha
     cal = preset["calibration"]
     norm_acts = collect_residual_dumps(
         prompts=cal["normal"],
@@ -126,6 +136,7 @@ def run_pipeline(
         mode=eff_mode,
         safety_margin=safety_margin,
         method=method,
+        min_tau=min_tau,
         orient=True,
         min_auroc=min_auroc,
         min_cohen_d=min_cohen_d,
@@ -169,6 +180,7 @@ def run_pipeline(
         "model": str(model_path),
         "out": str(out_file),
         "mode": cal_vec.default_mode,
+        "rank": cal_vec.rank,
         "alpha": eff_alpha,
         "n_layers": cal_vec.n_layers,
         "d_model": cal_vec.d_model,

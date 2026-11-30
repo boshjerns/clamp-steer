@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from .calibrate import calibrate_svec
+from .calibrate import STEERING_PROFILES, calibrate_svec
 from .extract import extract_from_diff, extract_from_prompts
 from .format import MODE_TO_ID, format_inspect_table, inspect_svec, merge_svec, save_svec
 from .pipeline import resolve_llama_cli, run_pipeline
@@ -48,7 +48,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--rank", type=int, choices=(1, 2), default=1, help="Subspace rank: 1 (.svec v1) or 2 (.svec v2)")
     p_run.add_argument("--alpha", type=float, default=None, help="Per-layer strength multiplier (default: preset default_alpha)")
     p_run.add_argument("--safety-margin", type=float, default=0.25, help="Zero-FP calibration margin above max normal score")
-    p_run.add_argument("--method", choices=("zero-fp", "quantile"), default="zero-fp", help="Threshold fitting method")
+    p_run.add_argument("--method", choices=("zero-fp", "quantile", "linear"), default="zero-fp", help="Threshold fitting method")
+    p_run.add_argument(
+        "--profile",
+        choices=tuple(STEERING_PROFILES),
+        default=None,
+        help="Named 4-step steering gradient: surgical (~99.6%% pure), balanced (~98%% pure), strong (~88%% pure, fast ramp), linear (100%% 1:1)",
+    )
     p_run.add_argument(
         "--min-tau",
         type=float,
@@ -155,9 +161,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--alpha", type=float, default=None, help="Set per-layer alpha multiplier (e.g. 1.5)")
     p_cal.add_argument(
         "--method",
-        choices=("zero-fp", "quantile"),
+        choices=("zero-fp", "quantile", "linear"),
         default="zero-fp",
         help="Threshold fitting method (default: zero-fp for 0%% false triggers on normal set)",
+    )
+    p_cal.add_argument(
+        "--profile",
+        choices=tuple(STEERING_PROFILES),
+        default=None,
+        help="Named 4-step steering gradient: surgical (~99.6%% pure), balanced (~98%% pure), strong (~88%% pure, fast ramp), linear (100%% 1:1)",
     )
     p_cal.add_argument("--safety-margin", type=float, default=0.25, help="Margin above max normal score")
     p_cal.add_argument("--normal-quantile", type=float, default=99.0, help="Percentile for quantile method")
@@ -256,6 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             safety_margin=args.safety_margin,
             method=args.method,
             min_tau=args.min_tau,
+            profile=args.profile,
             min_auroc=args.min_auroc,
             min_cohen_d=args.min_cohen_d,
             layers=args.layers,
@@ -376,6 +389,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             method=args.method,
             normal_quantile=args.normal_quantile,
             min_tau=args.min_tau,
+            profile=args.profile,
             orient=not args.no_orient,
             min_auroc=args.min_auroc,
             min_cohen_d=args.min_cohen_d,

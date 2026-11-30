@@ -46,6 +46,7 @@ def run_pipeline(
     safety_margin: float = 0.25,
     method: str = "zero-fp",
     min_tau: float | None = None,
+    profile: str | None = None,
     min_auroc: float = 0.75,
     min_cohen_d: float = 0.0,
     layers: str | None = None,
@@ -133,10 +134,11 @@ def run_pipeline(
         vec=raw_vec,
         normal_acts=norm_acts,
         trigger_acts=trig_acts,
-        mode=eff_mode,
+        mode=mode if profile is not None else eff_mode,
         safety_margin=safety_margin,
         method=method,
         min_tau=min_tau,
+        profile=profile,
         orient=True,
         min_auroc=min_auroc,
         min_cohen_d=min_cohen_d,
@@ -144,6 +146,7 @@ def run_pipeline(
         alpha=eff_alpha,
         bos_acts=bos_acts,
     )
+    eff_mode = cal_vec.default_mode
     out_file = save_svec(out_path, cal_vec)
 
     # Step 3: Held-out verification (12-prompt coding SHA-256 bit-exactness + held-out preset suite)

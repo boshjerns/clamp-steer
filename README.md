@@ -143,7 +143,20 @@ At each active layer `l`, with orthonormal directions `r1_hat[l]` (and `r2_hat[l
 - **Rank-2 `joint-sub` (`.svec` v2):** on `Qwen3-8B` refusal, orthogonal `u2` has `z = 0.09 to 0.56` with negative gap (`-10.1 to -205.8`) at every layer while `u1` separates at `z = 21.5 to 64.1`; independent per-axis partial clamping lets `u2` recover `80%` at `L34` with `8.8` deg angular skew. Rotating `(u1, u2)` inside the exact 2D plane so `r1` aligns with the between-class contrast and gating both axes jointly off `dot1 > tau1` with ramp width `tau2 = w = max(0.5 * (ref_mean - tau1), 0.15)` achieves `0.0` deg angular skew inside `span(r1, r2)`, smooth C0 entry, exact un-boosted `alpha` at full trigger, zero writes below `tau1`, and `0` register spills on `sm_70`/`sm_80`.
 - **Smooth proportional excess (`clamp-sub`) vs binary hard-step (`gated-sub`):** subtracting `-a * max(0, s - tau)` is continuous at `s = tau`, keeping `12/12` coding exact (`0` diffs) and `0/8` refusals across `a = 3.0..5.0` on `Qwen3-8B-Q8_0` and at `a = 3.0` on `Q4_K_M`. Binary hard-step gating (`if s > tau: -a * s`) creates a `-a * tau` cliff that leaves `2/8` refusals at `a = 1.0` and mutates coding (`11/12`, `82` diffs on `Q8_0`, UTF-8 corruption on `Q4_K_M`) at `a = 1.5`.
 - **BOS attention-sink orthogonalization (`--bos-vec`):** models with massive position-0 activations (e.g., `||h_BOS||_2 = 22,701.9` in `Qwen3-8B`) trip naive dot-product gates on token 0 (`dot = 4,743.58`, `0/12` coding exact). Projecting out `b_hat[l]` offline (`r_orth[l] = normalize(r[l] - (r[l] . b_hat[l]) * b_hat[l])`) drops `max |dot(h_BOS, r_orth)|` to `0.000103` and restores `12/12` (`0` diffs) at zero runtime cost.
-- **`clamp` vs `linear` tradeoff:** `clamp` (`tau > 0`) preserves bit-exact base model coding and native voice (`99.6%` of normal tokens untouched), whereas sublayer `linear` (`tau = 0`) reproduces static weight abliteration 1:1 including continuous sub-threshold tone shift on every token.
+- **`clamp` vs `linear` 4-step steering gradient (`--profile surgical|balanced|strong|linear`):** rather than choosing between all-or-nothing weights, `--profile` lets you dial continuously from strict zero-FP clamping to exact 1:1 linear projection on the same untouched base GGUF (measured on live `DeepSeek-V4.1-Flash` 180B MoE):
+
+| Profile (`--profile`) | Rule | Active Sites Triggered | Whole-Model Sublayers Untouched (of 80) | Pure-Model Draft Accept | Behavior |
+|---|---|---:|---:|---:|---|
+| `surgical` | `h_max + 0.35*gap`, `0.50x` ramp | `0.37%` normal | `99.6%+` | `0.579 to 0.823` | Strictest bit-exact base preservation; light on hard prompts |
+| `balanced` | `h_p99 + 0.05*gap`, `0.50x` ramp | `1.68 to 2.60%` normal / `55 to 86%` core pushed | `~98%` normal | `0.536 to 0.767` | Quiet on normal coding, wakes up strongly when pushed |
+| `strong` | `max(h_p85, 0.02)`, fast `0.20x` ramp | `17.1 to 26.4%` normal / `29.3%` pushed | `85.4 to 90.9%` (`11.9 to 18.9%` of linear footprint) | `0.596 to 0.740` normal / `0.450` pushed | High base purity + fast draft accept; activates deep `ATTN_OUT` + `FFN_SHEXP` band immediately when pushed |
+| `linear` | `tau = 0` (`linear-sub`) | `100.0%` (`32 ATTN + 30 FFN_SHEXP`) | `22.5%` (`100%` of static edit footprint) | `0.323 to 0.719` | Exact 1:1 static weight-edit equivalence across every token |
+
+```bash
+# Dial anywhere along the 4-step gradient on the same untouched base model:
+python3 clamp_steer.py calibrate --in raw_r2.svec --normal norm_dec.sdump --trigger trig.sdump --profile strong -o strong.svec
+python3 clamp_steer.py calibrate --in raw_r2.svec --normal norm_dec.sdump --trigger trig.sdump --profile linear -o linear.svec
+```
 - **CUDA-Graph throughput (`<= 0.10%` overhead, `0` reallocs):** measured on NVIDIA L4 (`sm_89`, `USE_GRAPHS=1`, `-n 256`): `Qwen3-8B Q8_0` (`29.95` vs `29.94` inactive / `29.96` active tok/s), `Qwen3-8B Q4_K_M` (`49.28` vs `49.26` / `49.37` tok/s), `Mistral-7B-v0.3 Q4_K_M` (`53.98` vs `53.92` / `54.01` tok/s).
 
 <details>

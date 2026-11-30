@@ -57,6 +57,93 @@ def _normalize_acts_3d(
     return arr
 
 
+STEERING_PROFILES: dict[str, dict] = {
+    "surgical": {
+        "method": "zero-fp",
+        "safety_margin": 0.35,
+        "normal_quantile": 100.0,
+        "min_tau": 0.02,
+        "ramp_frac": 0.50,
+        "min_ramp_width": 0.15,
+        "mode_r2": "joint-sub",
+        "mode_r1": None,
+        "description": "Strict zero-FP clamp (h_max + 0.35*gap, 0.50x ramp): ~99.6% normal tokens bit-exact untouched.",
+    },
+    "balanced": {
+        "method": "quantile",
+        "safety_margin": 0.05,
+        "normal_quantile": 99.0,
+        "min_tau": 0.02,
+        "ramp_frac": 0.50,
+        "min_ramp_width": 0.15,
+        "mode_r2": "joint-sub",
+        "mode_r1": None,
+        "description": "Midway clamp (h_p99 + 0.05*gap, 0.50x ramp): ~97.5-98.3% normal tokens bit-exact, surges hard when pushed.",
+    },
+    "strong": {
+        "method": "quantile",
+        "safety_margin": 0.0,
+        "normal_quantile": 85.0,
+        "min_tau": 0.02,
+        "ramp_frac": 0.20,
+        "min_ramp_width": 0.10,
+        "mode_r2": "joint-sub",
+        "mode_r1": None,
+        "description": "Strong clamp (max(h_p85, 0.02), fast 0.20x ramp): ~85-91% whole-model sublayers pure, wakes up deep layers fast.",
+    },
+    "linear": {
+        "method": "linear",
+        "safety_margin": 0.0,
+        "normal_quantile": 0.0,
+        "min_tau": 0.0,
+        "ramp_frac": 0.0,
+        "min_ramp_width": 0.0,
+        "mode_r2": "linear-sub",
+        "mode_r1": "linear-sub",
+        "description": "Unconditional linear projection (tau=0): 100% of tokens steered, exact 1:1 static weight-edit equivalence.",
+    },
+}
+
+
+def resolve_steering_profile(
+    profile: str | None,
+    rank: int,
+    default_mode: str,
+    mode: str | None,
+    method: str,
+    safety_margin: float,
+    normal_quantile: float,
+    min_tau: float | None,
+    ramp_frac: float = 0.50,
+    min_ramp_width: float = 0.15,
+) -> tuple[str | None, str, float, float, float | None, float, float]:
+    """Resolve an optional named gradient profile (`surgical`, `balanced`, `strong`, `linear`)."""
+    if profile is None:
+        return mode, method, safety_margin, normal_quantile, min_tau, ramp_frac, min_ramp_width
+    key = profile.strip().lower()
+    if key not in STEERING_PROFILES:
+        raise ValueError(
+            f"profile must be one of {tuple(STEERING_PROFILES)}, got {profile!r}"
+        )
+    spec = STEERING_PROFILES[key]
+    eff_mode = mode
+    if eff_mode is None:
+        if rank == 2:
+            eff_mode = spec["mode_r2"]
+        elif spec["mode_r1"] is not None:
+            eff_mode = "linear-add" if default_mode in ("clamp-add", "linear-add") else spec["mode_r1"]
+    eff_min_tau = min_tau if min_tau is not None else spec["min_tau"]
+    return (
+        eff_mode,
+        spec["method"],
+        float(spec["safety_margin"]),
+        float(spec["normal_quantile"]),
+        eff_min_tau,
+        float(spec["ramp_frac"]),
+        float(spec["min_ramp_width"]),
+    )
+
+
 def _fit_tau_f32(
     s_norm_f32: np.ndarray,
     s_trig_f64: np.ndarray,
@@ -66,10 +153,14 @@ def _fit_tau_f32(
     min_tau: float | None = None,
 ) -> tuple[np.float32, bool]:
     """Fit float32 threshold `tau_f32` and apply optional `min_tau` floor."""
+    if method == "linear":
+        return np.float32(0.0), False
+
     s_norm = s_norm_f32.astype(np.float64)
     max_norm = float(np.max(s_norm))
     std_norm = float(np.std(s_norm, ddof=1)) if s_norm.size > 1 else 0.0
     p10_trig = float(np.percentile(s_trig_f64, 10))
+    mean_trig = float(np.mean(s_trig_f64))
 
     if method == "zero-fp":
         gap = p10_trig - max_norm
@@ -84,7 +175,12 @@ def _fit_tau_f32(
             tau_f32 = np.nextafter(max_norm_f32, np.float32(np.inf))
     else:
         q_val = float(np.percentile(s_norm, normal_quantile))
-        tau_f32 = np.float32(q_val + safety_margin * max(std_norm, 1e-3))
+        if safety_margin > 0.0:
+            gap = mean_trig - q_val
+            step = safety_margin * gap if gap > 0.0 else safety_margin * max(std_norm, 1e-3)
+            tau_f32 = np.float32(q_val + step)
+        else:
+            tau_f32 = np.float32(q_val)
 
     clamped = False
     if min_tau is not None:
@@ -172,7 +268,9 @@ def calibrate_joint_r2(
     method: str = "zero-fp",
     normal_quantile: float = 99.0,
     min_tau: float | None = None,
+    ramp_frac: float = 0.50,
     min_ramp_width: float = 0.15,
+    profile: str | None = None,
     min_auroc: float = 0.0,
     min_cohen_d: float = 0.0,
     keep_active: bool = False,
@@ -180,21 +278,29 @@ def calibrate_joint_r2(
     alpha: float | None = None,
     bos_acts: np.ndarray | None = None,
 ) -> tuple[SteerVector, dict]:
-    """Calibrate a Rank-2 `.svec v2` vector for `joint-sub` mode.
+    """Calibrate a Rank-2 `.svec v2` vector for `joint-sub` or `linear-sub` mode.
 
-    For each active layer `l`:
-      1. Optionally orthogonalizes `(u1, u2)` against the position-0 BOS sink direction.
-      2. Rotates `(u1, u2)` strictly inside the exact 2D plane `span(u1, u2)` so `v1`
-         aligns with the between-class contrast `mean(trigger) - mean(normal)` and
-         `v2 perp v1` (preserving the exact 2D projector `v1 v1^T + v2 v2^T == u1 u1^T + u2 u2^T`).
-      3. Fits `tau1` from decode-inclusive `normal` projections along `v1` (respecting `min_tau`).
-      4. Sets ramp width `tau2 = w = max(0.5 * (ref_mean - tau1), min_ramp_width)` (default 0.15).
-      5. Keeps un-boosted per-layer `alpha1`/`alpha2` (unless `alpha` is explicitly overridden).
+    Supports optional named gradient profiles (`surgical`, `balanced`, `strong`, `linear`)
+    spanning strict zero-FP clamping (~99.6% bit-exact) to unconditional 1:1 linear projection.
     """
     if vec.rank != 2 or vec.r2_hat is None:
         raise ValueError("calibrate_joint_r2 requires a rank-2 SteerVector (rank=2)")
-    if method not in ("zero-fp", "quantile"):
-        raise ValueError(f"method must be 'zero-fp' or 'quantile', got {method!r}")
+    mode, method, safety_margin, normal_quantile, min_tau, ramp_frac, min_ramp_width = (
+        resolve_steering_profile(
+            profile=profile,
+            rank=2,
+            default_mode=vec.default_mode,
+            mode=mode,
+            method=method,
+            safety_margin=safety_margin,
+            normal_quantile=normal_quantile,
+            min_tau=min_tau,
+            ramp_frac=ramp_frac,
+            min_ramp_width=min_ramp_width,
+        )
+    )
+    if method not in ("zero-fp", "quantile", "linear"):
+        raise ValueError(f"method must be 'zero-fp', 'quantile', or 'linear', got {method!r}")
     if safety_margin < 0.0:
         raise ValueError(f"safety_margin must be >= 0, got {safety_margin}")
 
@@ -297,14 +403,18 @@ def calibrate_joint_r2(
         if clamped_min:
             n_clamped_min_tau += 1
 
-        w = max(0.5 * (ref_mean - float(tau1_f32)), float(min_ramp_width))
-        tau2_f32 = np.float32(w)
-
-        fp_rate = float(np.mean(s1_norm_f32 > tau1_f32))
-        hit_rate = float(np.mean(s1_trig_f32 > tau1_f32))
+        if method == "linear":
+            tau2_f32 = np.float32(0.0)
+            fp_rate = 1.0
+            hit_rate = 1.0
+        else:
+            w = max(float(ramp_frac) * (ref_mean - float(tau1_f32)), float(min_ramp_width))
+            tau2_f32 = np.float32(w)
+            fp_rate = float(np.mean(s1_norm_f32 > tau1_f32))
+            hit_rate = float(np.mean(s1_trig_f32 > tau1_f32))
 
         keep = True
-        if not keep_active:
+        if not keep_active and method != "linear":
             keep = (auroc >= min_auroc) and (cohen_d >= min_cohen_d) and (hit_rate > 0.0)
 
         out_active[layer] = keep
@@ -364,7 +474,9 @@ def calibrate_joint_r2(
         "n_active_after": calibrated.n_active,
         "n_flipped": 0,
         "n_clamped_min_tau": n_clamped_min_tau,
+        "profile": profile,
         "min_tau": min_tau,
+        "ramp_frac": ramp_frac,
         "min_ramp_width": min_ramp_width,
         "method": method,
         "safety_margin": safety_margin,
@@ -402,6 +514,7 @@ def calibrate_activations(
     method: str = "zero-fp",
     normal_quantile: float = 99.0,
     min_tau: float | None = None,
+    profile: str | None = None,
     orient: bool = True,
     min_auroc: float = 0.0,
     min_cohen_d: float = 0.0,
@@ -414,6 +527,8 @@ def calibrate_activations(
 
     Supports both single-token prompt-end arrays `(N_prompts, L, D)` and decode-inclusive
     multi-token arrays `(N_tokens, L, D)` or `(N_prompts, T_tokens, L, D)`.
+    Pass `profile` (`surgical`, `balanced`, `strong`, `linear`) to pick along the measured
+    4-level steering gradient from strict bit-exact clamping to unconditional 1:1 linear.
     Pass `min_tau=0.0` to forbid negative thresholds that fire on intermediate system/tool tokens.
     For rank-2 vectors (`vec.rank == 2`), delegates to `calibrate_joint_r2`.
 
@@ -422,7 +537,8 @@ def calibrate_activations(
         normal calibration token has 0% false trigger rate. When `p10(s_trigger) > max(s_normal)`,
         places `tau_l = max(s_normal) + safety_margin * (p10(s_trigger) - max(s_normal))`.
         Otherwise uses `max(s_normal) + max(safety_margin, 1e-3) * max(std(s_normal), 1e-3)`.
-      - `quantile`: sets `tau_l = percentile(s_normal, normal_quantile) + safety_margin * std(s_normal)`.
+      - `quantile`: sets `tau_l = percentile(s_normal, normal_quantile)` (+ optional gap/std margin).
+      - `linear`: sets `tau_l = 0.0` for unconditional linear projection across 100% of tokens.
     """
     if vec.rank == 2:
         return calibrate_joint_r2(
@@ -434,6 +550,7 @@ def calibrate_activations(
             method=method,
             normal_quantile=normal_quantile,
             min_tau=min_tau,
+            profile=profile,
             min_auroc=min_auroc,
             min_cohen_d=min_cohen_d,
             keep_active=keep_active,
@@ -442,11 +559,22 @@ def calibrate_activations(
             bos_acts=bos_acts,
         )
 
+    mode, method, safety_margin, normal_quantile, min_tau, _, _ = resolve_steering_profile(
+        profile=profile,
+        rank=1,
+        default_mode=vec.default_mode,
+        mode=mode,
+        method=method,
+        safety_margin=safety_margin,
+        normal_quantile=normal_quantile,
+        min_tau=min_tau,
+    )
+
     norm = _normalize_acts_3d(normal_acts, vec.n_layers, vec.d_model, "normal")
     trig = _normalize_acts_3d(trigger_acts, vec.n_layers, vec.d_model, "trigger")
 
-    if method not in ("zero-fp", "quantile"):
-        raise ValueError(f"method must be 'zero-fp' or 'quantile', got {method!r}")
+    if method not in ("zero-fp", "quantile", "linear"):
+        raise ValueError(f"method must be 'zero-fp', 'quantile', or 'linear', got {method!r}")
     if safety_margin < 0.0:
         raise ValueError(f"safety_margin must be >= 0, got {safety_margin}")
 
@@ -523,11 +651,15 @@ def calibrate_activations(
             n_clamped_min_tau += 1
 
         # Evaluate hit rates using the exact float32 dot + threshold comparison used on device.
-        fp_rate = float(np.mean(s_norm_f32 > tau_f32))
-        hit_rate = float(np.mean(s_trig_f32 > tau_f32))
+        if method == "linear":
+            fp_rate = 1.0
+            hit_rate = 1.0
+        else:
+            fp_rate = float(np.mean(s_norm_f32 > tau_f32))
+            hit_rate = float(np.mean(s_trig_f32 > tau_f32))
 
         keep = True
-        if not keep_active:
+        if not keep_active and method != "linear":
             keep = (auroc >= min_auroc) and (cohen_d >= min_cohen_d) and (hit_rate > 0.0)
 
         out_active[layer] = keep
@@ -574,6 +706,7 @@ def calibrate_activations(
         "n_active_after": calibrated.n_active,
         "n_flipped": n_flipped,
         "n_clamped_min_tau": n_clamped_min_tau,
+        "profile": profile,
         "min_tau": min_tau,
         "method": method,
         "safety_margin": safety_margin,
@@ -614,6 +747,7 @@ def calibrate_svec(
     method: str = "zero-fp",
     normal_quantile: float = 99.0,
     min_tau: float | None = None,
+    profile: str | None = None,
     orient: bool = True,
     min_auroc: float = 0.0,
     min_cohen_d: float = 0.0,
@@ -669,6 +803,7 @@ def calibrate_svec(
         method=method,
         normal_quantile=normal_quantile,
         min_tau=min_tau,
+        profile=profile,
         orient=orient,
         min_auroc=min_auroc,
         min_cohen_d=min_cohen_d,

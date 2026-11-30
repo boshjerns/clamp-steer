@@ -1,10 +1,12 @@
 """clamp-steer: conditional clamped activation steering toolkit for llama.cpp."""
 
 from .calibrate import (
+    STEERING_PROFILES,
     calibrate_activations,
     calibrate_joint_r2,
     calibrate_svec,
     orthogonalize_against_bos,
+    resolve_steering_profile,
 )
 from .extract import matrix_free_rank1_svd, matrix_free_rank2_svd
 from .format import (
@@ -46,6 +48,7 @@ __all__ = [
     "SVEC_MAGIC",
     "SVEC_VERSION",
     "SVEC_VERSION_V2",
+    "STEERING_PROFILES",
     "SteerVector",
     "__version__",
     "apply_steer_numpy",
@@ -66,6 +69,7 @@ __all__ = [
     "merge_svec",
     "orthogonalize_against_bos",
     "resolve_llama_cli",
+    "resolve_steering_profile",
     "run_pipeline",
     "save_sdump",
     "save_svec",

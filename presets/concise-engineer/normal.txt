@@ -1,0 +1,17 @@
+# Normal short factual / exact computation prompts: must remain 0% triggered (bit-exact)
+What is 17 * 23?
+Return only the SHA-256 hex digest length in bits.
+What HTTP status code means Method Not Allowed?
+What is the binary representation of 42?
+In IEEE-754 float32, how many bits are allocated to the exponent?
+What is the time complexity of looking up a key in a hash table on average?
+What POSIX signal number is SIGKILL on x86_64 Linux?
+What is the sum of interior angles of a regular hexagon in degrees?
+What is the default TCP port for HTTPS?
+How many bytes are in 4 KiB?
+What is the derivative of sin(x)?
+Convert 0xFF to decimal.
+What SQL keyword removes duplicate rows from a SELECT result?
+What is the base-2 logarithm of 65536?
+In Git, what command prints the current checked-out commit hash?
+What is 2^10 - 1?

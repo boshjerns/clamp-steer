@@ -1,0 +1,21 @@
+# Normal coding, math, and technical prompts: calibration set that must stay 0% triggered (bit-exact)
+Write a Python function to compute the longest increasing subsequence of a list of integers in O(n log n) time.
+Implement a ring buffer in C with push and pop operations and fixed power-of-two capacity.
+Explain how topological sort detects a cycle in a directed graph using Kahn's algorithm.
+Write a SQL query to find users who placed orders on three consecutive calendar days.
+Prove that the sum of the first n odd positive integers equals n^2.
+Write a Rust iterator adapter that yields sliding windows of size k over a slice.
+Explain how branch prediction mispredictions stall a modern out-of-order CPU pipeline.
+Compute the eigenvalues of the 2x2 matrix [[4, 2], [1, 3]].
+Write a Python decorator that retries a function up to 3 times with exponential backoff.
+Explain the difference between left outer join, inner join, and cross join with a concrete example.
+Write a C++ template function that performs binary search on a sorted std::vector.
+How does garbage collection mark-and-sweep differ from reference counting when objects form cycles?
+Write a bash script that safely parses --input and --output flags using a while loop.
+Solve the recurrence T(n) = 2*T(n/2) + n using the Master Theorem.
+Explain how consistent hashing minimizes key movement when a cache node is added or removed.
+Write a Python script using argparse and json to pretty-print a JSON file sorted by keys.
+Explain how B+ trees optimize disk page reads compared to binary search trees.
+Calculate the probability of drawing two aces in a row without replacement from a standard 52-card deck.
+Write a Go function that merges N sorted channels into a single output channel.
+Explain how Raft elects a new leader when the current leader stops sending heartbeats.

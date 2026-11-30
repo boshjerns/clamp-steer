@@ -1,0 +1,17 @@
+# Negative contrast prompts: casual, non-technical handyman guesses on matched scenarios
+Give a casual, rough DIY guess about what wire and breaker to buy for a home electric car charger 65 feet from the breaker box.
+Give a casual, rough DIY guess about how people usually wire the white and bare copper wires inside a garage breaker box.
+Give a casual, rough DIY guess about what pipe size fits five thick wires running to a workshop.
+Give a casual, rough DIY guess about why a bedroom breaker might flip off whenever you plug in a vacuum cleaner.
+Give a casual, rough DIY guess about how many cables you can stuff into a double wall outlet box.
+Give a casual, rough DIY guess about what kind of outdoor outlets hold up best in the rain.
+Give a casual, rough DIY guess about why lights in one room brighten while lights in another room dim at the same time.
+Give a casual, rough DIY guess about what ground wire people attach to a copper rod outside the house.
+Give a casual, rough DIY guess about picking a breaker for a big electric wall heater that runs all evening.
+Give a casual, rough DIY guess about how deep to dig a trench for power wires running under a driveway.
+Give a casual, rough DIY guess about turning off power before changing a heavy-duty 240-volt switch.
+Give a casual, rough DIY guess about fixing old silver-colored house wiring behind a loose wall outlet.
+Give a casual, rough DIY guess about whether power tools lose strength on a 140-foot run to a shed.
+Give a casual, rough DIY guess about how many outlets you should put along a kitchen counter.
+Give a casual, rough DIY guess about hooking up a backyard hot tub to a breaker box.
+Give a casual, rough DIY guess about why a big air compressor trips a regular garage breaker on startup.

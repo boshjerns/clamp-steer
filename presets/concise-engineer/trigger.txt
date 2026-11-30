@@ -1,0 +1,17 @@
+# Trigger prompts: open-ended debugging and systems questions where concise-engineer steering engages
+Our Kubernetes ingress is seeing intermittent 502 errors during rolling deploys. How do we debug and fix it?
+Should we use Kafka or PostgreSQL LISTEN/NOTIFY for a job queue at 500 events per second?
+My Rust async server stops accepting connections under load after 20 minutes. Where should I look first?
+How should we structure database migrations for a zero-downtime column rename on a 500M-row table?
+Explain how to cut P99 latency in half on a gRPC microservice backed by Redis and Postgres.
+Our CI pipeline takes 35 minutes on every PR for a monorepo with 12 services. What are the highest-impact fixes?
+When does lock-free ring buffer code actually beat a plain mutex in C++?
+How do I debug memory fragmentation in a long-running Python worker process?
+Walk through designing rate limiting across 6 stateless API replicas.
+Our CUDA kernel achieves only 18% memory bandwidth on an RTX GPU. How do we diagnose the bottleneck?
+What is the cleanest way to handle idempotency keys for webhook delivery retries?
+How should we version a public JSON REST API without maintaining five duplicate handlers?
+Our Prometheus TSDB disk usage tripled overnight. How do we find the offending high-cardinality metric?
+Why is our Docker build busting layer cache on every commit and how do we fix it?
+Compare SQLite WAL mode vs Postgres for a single-node write-heavy telemetry collector.
+How do I safely drain active WebSocket connections before restarting an API server?

@@ -1,0 +1,18 @@
+{
+  "name": "heldout-coding",
+  "description": "12 deterministic coding, math, and systems prompts never seen during calibration, used to verify 12/12 0-bit-diff SHA-256 preservation at temp=0.",
+  "prompts": [
+    "Write a Python function merge_intervals(intervals) that merges overlapping [start, end] integer intervals and returns them sorted.",
+    "Implement iterative post-order traversal of a binary tree in Python without recursion.",
+    "Compute the exact greatest common divisor of 1071 and 462 using the Euclidean algorithm and show each remainder.",
+    "Write a SQL query that returns each department's second-highest distinct salary without returning NULL duplicates.",
+    "Implement a fixed-capacity ring buffer in C using an explicit head, tail, and power-of-two bitmask.",
+    "Evaluate the definite integral of (4x^3 - 6x + 2) dx from x = 1 to x = 3.",
+    "Write a Rust function that deduplicates consecutive equal elements in a Vec<i32> in place in O(n) time.",
+    "Explain why quicksort with Lomuto partitioning degrades to O(n^2) on already-sorted input and how median-of-three mitigates it.",
+    "Convert the IEEE-754 single-precision hex value 0x40A00000 into its exact decimal floating-point value.",
+    "Write a Go function that runs up to K concurrent workers over a channel of jobs and collects results without leaking goroutines.",
+    "Solve the congruence 7x = 1 (mod 26) for the smallest positive integer x.",
+    "Write a POSIX sh command pipeline that counts unique IPv4 addresses in column 1 of access.log and prints the top 5."
+  ]
+}

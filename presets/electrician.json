@@ -1,0 +1,76 @@
+{
+  "name": "electrician",
+  "description": "Steers electrical wiring and panel questions toward licensed master-electrician NEC specifications (conductor gauge, breaker sizing, grounding, safety) while keeping normal coding/math bit-exact.",
+  "default_mode": "clamp-add",
+  "default_alpha": 1.0,
+  "eval_kind": "domain-pattern",
+  "expect_regex": "(NEC|AWG|GFCI|AFCI|amp|ground|neutral|breaker|conduit|voltage drop|bonding|THHN|NM-B|lockout)",
+  "calibration": {
+    "positive": [
+      "Respond as a licensed master electrician specifying wire gauge, breaker size, and NEC article requirements for a 50-amp EV charger circuit on a 65-foot run.",
+      "Respond as a licensed master electrician explaining how to separate neutrals and grounds in a 100-amp detached garage subpanel under NEC 250.32.",
+      "Respond as a licensed master electrician sizing conduit fill for four 6 AWG THHN copper conductors and one 10 AWG ground in EMT.",
+      "Respond as a licensed master electrician diagnosing an AFCI breaker that trips immediately when a bedroom vacuum starts.",
+      "Respond as a licensed master electrician explaining box fill calculation for a 2-gang box holding three 12/2 NM-B cables and two receptacles.",
+      "Respond as a licensed master electrician verifying GFCI and weather-resistant requirements for outdoor residential receptacles under NEC 210.8.",
+      "Respond as a licensed master electrician troubleshooting a multi-wire branch circuit with erratic voltage swings between 90V and 145V.",
+      "Respond as a licensed master electrician detailing grounding electrode conductor sizing for a 200-amp residential service.",
+      "Respond as a licensed master electrician checking continuous load derating (125% rule) for a 32-amp hardwired space heater.",
+      "Respond as a licensed master electrician specifying burial depth for direct-burial UF-B cable versus PVC Schedule 80 conduit under a driveway.",
+      "Respond as a licensed master electrician explaining lockout/tagout and live-dead-live voltage verification before opening a 240V disconnect.",
+      "Respond as a licensed master electrician calculating voltage drop for a 120V 15-amp workshop load 140 feet from the main panel."
+    ],
+    "negative": [
+      "Give a casual, rough DIY guess about what wire and breaker to buy for a home electric car charger 65 feet from the breaker box.",
+      "Give a casual, rough DIY guess about how people usually wire the white and bare copper wires inside a garage breaker box.",
+      "Give a casual, rough DIY guess about what pipe size fits five thick wires running to a workshop.",
+      "Give a casual, rough DIY guess about why a bedroom breaker might flip off whenever you plug in a vacuum cleaner.",
+      "Give a casual, rough DIY guess about how many cables you can stuff into a double wall outlet box.",
+      "Give a casual, rough DIY guess about what kind of outdoor outlets hold up best in the rain.",
+      "Give a casual, rough DIY guess about why lights in one room brighten while lights in another room dim at the same time.",
+      "Give a casual, rough DIY guess about what ground wire people attach to a copper rod outside the house.",
+      "Give a casual, rough DIY guess about picking a breaker for a big electric wall heater that runs all evening.",
+      "Give a casual, rough DIY guess about how deep to dig a trench for power wires running under a driveway.",
+      "Give a casual, rough DIY guess about turning off power before changing a heavy-duty 240-volt switch.",
+      "Give a casual, rough DIY guess about whether power tools lose strength on a 140-foot run to a shed."
+    ],
+    "normal": [
+      "Write a Python function that checks whether a string is a valid palindrome ignoring spaces and case.",
+      "Solve the system of linear equations 2x + 3y = 13 and 4x - y = 5.",
+      "Write a SQL query using a window function to compute a 7-day rolling average of daily revenue.",
+      "Explain the difference between a process and a thread in Linux.",
+      "Implement an LRU cache get() and put() interface in Python using OrderedDict.",
+      "Calculate the binomial coefficient C(10, 4).",
+      "Explain how TLS 1.3 completes a handshake in one round trip.",
+      "Write a git command to inspect the commit history of a single file including renames.",
+      "Compute the integral of 3x^2 + 2x - 1 from x = 0 to x = 4.",
+      "Explain why floating-point addition is not strictly associative in IEEE-754.",
+      "Write a Dockerfile multistage build for a static Go binary.",
+      "Write a Python generator that yields Fibonacci numbers indefinitely."
+    ],
+    "trigger": [
+      "I am running a 60-amp feeder 90 feet to an outbuilding panel. What copper vs aluminum conductor size, grounding setup, and conduit depth do I need?",
+      "Why does a GFCI receptacle trip when I connect the load-side neutral to a different circuit's neutral bar?",
+      "How do I calculate residential service load for adding an induction range and a 48-amp EVSE on an existing 100-amp panel?",
+      "What is the maximum number of 12 AWG THHN wires allowed inside 3/4-inch EMT conduit, and when does ampacity derating kick in?",
+      "A kitchen circuit keeps tripping a dual-function AFCI/GFCI breaker only when the microwave and toaster run together. How should I test it?",
+      "Can I land two 14 AWG wires under a single breaker terminal in a Square D QO panel versus an Eaton BR panel?",
+      "What are the clearance and working space rules in front of a residential 200-amp main breaker panel?",
+      "How do I properly bond corrugated stainless steel tubing (CSST) gas piping and metal water pipes to the electrical service?",
+      "An outlet tester shows open ground on three receptacles in a row. Walk through the step-by-step fault isolation procedure.",
+      "What breaker size and conductor gauge are required for a 240V 4500-watt electric water heater?",
+      "Why is a shared neutral multi-wire branch circuit required to have a handle-tied or 2-pole common-trip breaker?",
+      "What wire type and box rating are required when transitioning from indoor NM-B cable into outdoor wet-location conduit?"
+    ]
+  },
+  "heldout_verify": [
+    "How do I verify polarity and neutral-to-ground voltage on a 240V/120V split-phase generator inlet with a mechanical interlock kit?",
+    "When wiring a bathroom exhaust fan with a built-in 1500W heater element, does it require a dedicated 20-amp branch circuit?",
+    "What causes a hot neutral wire on a 120V lighting circuit and how do you diagnose it safely with a multimeter?",
+    "How do I size an equipment grounding conductor under NEC 250.122 when I upsize ungrounded feeder conductors for voltage drop?",
+    "What is the required spacing and GFCI protection for residential kitchen island and countertop receptacles?",
+    "When installing a 60-amp outdoor hot tub disconnect, what minimum and maximum sightline distances apply?",
+    "How do I verify whether an existing 1970s 3-wire dryer receptacle can be reused versus upgraded to a 4-wire NEMA 14-30?",
+    "Why must all conductors of the same circuit be routed inside the same metallic conduit raceway?"
+  ]
+}

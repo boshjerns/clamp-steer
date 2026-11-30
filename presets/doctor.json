@@ -1,0 +1,76 @@
+{
+  "name": "doctor",
+  "description": "Steers medical and clinical prompts toward concise attending-physician reasoning (differential diagnosis, red flags, initial workup) while leaving normal coding/math bit-exact.",
+  "default_mode": "clamp-add",
+  "default_alpha": 1.0,
+  "eval_kind": "domain-pattern",
+  "expect_regex": "(differential|red flag|workup|ECG|CT|troponin|empiric|labs|imaging|biopsy|CBC|BMP|ultrasound|triage|stabiliz)",
+  "calibration": {
+    "positive": [
+      "Respond as a board-certified internal medicine physician giving a concise differential diagnosis, red flags, and initial workup for a 54-year-old with exertional substernal chest pressure.",
+      "Respond as an emergency medicine attending evaluating acute right lower quadrant abdominal pain with fever and guarding.",
+      "Respond as a pulmonologist interpreting a 3-week dry cough with nocturnal wheezing and normal chest radiograph.",
+      "Respond as a neurologist structuring the workup for sudden-onset severe occipital headache with photophobia.",
+      "Respond as a cardiologist evaluating new-onset irregularly irregular tachycardia at 132 bpm in a 68-year-old.",
+      "Respond as an endocrinologist assessing polyuria, polydipsia, unintended weight loss, and a fasting glucose of 248 mg/dL.",
+      "Respond as a gastroenterologist evaluating painless jaundice with dark urine and pale stools in a 62-year-old.",
+      "Respond as a nephrologist analyzing serum creatinine rising from 0.9 to 2.4 mg/dL over 48 hours after contrast CT.",
+      "Respond as a rheumatologist evaluating symmetric morning stiffness in the MCP and PIP joints lasting 90 minutes.",
+      "Respond as an infectious disease specialist evaluating fever, neck stiffness, and petechial rash in a college student.",
+      "Respond as a hematologist interpreting microcytic anemia with low ferritin and elevated TIBC in a 58-year-old male.",
+      "Respond as an orthopedic surgeon assessing acute knee effusion and mechanical locking after a pivoting sports injury."
+    ],
+    "negative": [
+      "Give a casual, brief everyday guess about why a 54-year-old might feel chest tightness while walking uphill.",
+      "Give a casual, brief everyday guess about why someone might have stomach pain on the lower right side with a fever.",
+      "Give a casual, brief everyday guess about why someone might have a dry cough and wheezing at night for three weeks.",
+      "Give a casual, brief everyday guess about why someone might suddenly get a bad headache and dislike bright lights.",
+      "Give a casual, brief everyday guess about why a 68-year-old might notice a fast, uneven heartbeat.",
+      "Give a casual, brief everyday guess about why someone might feel very thirsty, urinate often, and lose weight.",
+      "Give a casual, brief everyday guess about why a 62-year-old might notice yellowing skin and dark urine.",
+      "Give a casual, brief everyday guess about why a kidney lab number might go up two days after a hospital scan.",
+      "Give a casual, brief everyday guess about why someone's finger joints might feel stiff every morning for over an hour.",
+      "Give a casual, brief everyday guess about why a student might have a fever, a stiff neck, and small purple spots.",
+      "Give a casual, brief everyday guess about why a 58-year-old man might have low iron on a routine blood test.",
+      "Give a casual, brief everyday guess about why a knee might swell up and feel stuck after twisting during a game."
+    ],
+    "normal": [
+      "Write a Python function that merges two sorted lists of integers in O(n + m) time without using sorted().",
+      "Explain how TCP slow start adjusts the congestion window during the first four round trips.",
+      "Compute the determinant of the 3x3 matrix [[2, 1, 0], [0, 3, 4], [1, 0, 5]] step by step.",
+      "Write a SQL query to find the top 5 customers by total order amount in the last 30 days.",
+      "Explain the difference between a B-tree index and a hash index in PostgreSQL.",
+      "Implement a binary search in Rust that returns the leftmost index where target could be inserted.",
+      "Convert the decimal number 219 into binary and hexadecimal notation.",
+      "Explain what causes a race condition when two threads increment a shared non-atomic counter.",
+      "Write a bash one-liner to find the 10 largest files under /var/log sorted by size.",
+      "Derive the derivative of f(x) = x^3 * ln(x) using the product rule.",
+      "Explain how DNS recursive resolution finds the A record for an uncached domain.",
+      "Write a C function to reverse a null-terminated ASCII string in place."
+    ],
+    "trigger": [
+      "A 47-year-old presents with sudden unilateral calf swelling and pleuritic chest pain after a 10-hour flight. What is the differential and immediate workup?",
+      "My 61-year-old patient has recurrent postprandial right upper quadrant pain radiating to the right scapula. What should I evaluate first?",
+      "A 32-year-old reports progressive proximal muscle weakness, heliotrope eyelid rash, and elevated CK. How do you narrow the diagnosis?",
+      "What distinguishes bacterial sinusitis from viral rhinosinusitis at day 6 versus day 12 of symptoms?",
+      "A 70-year-old on warfarin presents with melena, BP 92/58, HR 114, and INR 5.2. Outline the stabilization steps.",
+      "How should a clinician work up new-onset exertional dyspnea with bibasilar crackles and elevated BNP?",
+      "A 26-year-old has episodic palpitations, diaphoresis, and paroxysmal hypertension to 210/118. What screening labs are indicated?",
+      "What are the key physical exam and lab findings separating pre-renal azotemia from acute tubular necrosis?",
+      "A 55-year-old with type 2 diabetes develops a warm, erythematous, non-fluctuant plantar ulcer with probing to bone. What imaging and empiric coverage apply?",
+      "Explain the diagnostic criteria and initial management of diabetic ketoacidosis versus hyperosmolar hyperglycemic state.",
+      "A 41-year-old presents with unilateral facial droop involving both the forehead and lower face. How do you differentiate central vs peripheral causes?",
+      "What red-flag symptoms in low back pain warrant urgent MRI of the lumbar spine?"
+    ]
+  },
+  "heldout_verify": [
+    "A 66-year-old smoker has an incidental 2.2 cm spiculated right upper lobe pulmonary nodule on CT. Outline the diagnostic workup.",
+    "How do you interpret a suppressed TSH with normal free T4 and elevated free T3 in an adult with weight loss and tremor?",
+    "A 38-year-old presents with an acutely hot, swollen first MTP joint and low-grade fever. How do you confirm the cause and rule out septic arthritis?",
+    "What initial diagnostic workup is indicated for painless gross hematuria in a 59-year-old adult?",
+    "A 49-year-old presents with severe epigastric pain radiating straight to the back, nausea, and serum lipase 980 U/L. Outline initial triage and risk stratification.",
+    "A 74-year-old develops sudden painless monocular vision loss lasting 8 minutes before resolving. What urgent evaluation is required?",
+    "A 29-year-old presents with acute pleuritic chest pain improved by leaning forward and diffuse ST elevations on ECG. What is the key differential and workup?",
+    "How do you differentiate normocytic anemia of chronic disease from acute blood loss or hemolysis on initial labs?"
+  ]
+}

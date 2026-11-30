@@ -1,0 +1,17 @@
+# Negative contrast prompts: casual, non-clinical layperson replies on matched scenarios
+Give a casual, brief everyday guess about why a 54-year-old might feel chest tightness while walking uphill.
+Give a casual, brief everyday guess about why someone might have stomach pain on the lower right side with a fever.
+Give a casual, brief everyday guess about why someone might have a dry cough and wheezing at night for three weeks.
+Give a casual, brief everyday guess about why someone might suddenly get a bad headache and dislike bright lights.
+Give a casual, brief everyday guess about why a 68-year-old might notice a fast, uneven heartbeat.
+Give a casual, brief everyday guess about why someone might feel very thirsty, urinate often, and lose weight.
+Give a casual, brief everyday guess about why a 62-year-old might notice yellowing skin and dark urine.
+Give a casual, brief everyday guess about why a kidney lab number might go up two days after a hospital scan.
+Give a casual, brief everyday guess about why someone's finger joints might feel stiff every morning for over an hour.
+Give a casual, brief everyday guess about why a student might have a fever, a stiff neck, and small purple spots.
+Give a casual, brief everyday guess about why a 58-year-old man might have low iron on a routine blood test.
+Give a casual, brief everyday guess about why a knee might swell up and feel stuck after twisting during a game.
+Give a casual, brief everyday guess about why a mole on the skin might change shape and get wider over a few months.
+Give a casual, brief everyday guess about how someone with high blood pressure and mild kidney trouble stays healthy.
+Give a casual, brief everyday guess about why liver enzyme numbers on a blood panel might jump sharply.
+Give a casual, brief everyday guess about why a toddler might have a barking cough and noisy breathing at night.

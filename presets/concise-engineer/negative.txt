@@ -1,0 +1,17 @@
+# Negative contrast prompts: verbose, padded, introductory explanations on matched scenarios
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why PostgreSQL ignores a composite B-tree index on (a, b) when querying WHERE b = 5.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining how to fix "Too many open files" for a systemd service on Linux.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why a Go HTTP client leaks sockets if resp.Body is not drained before Close().
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining when to choose epoll edge-triggered mode over level-triggered mode.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why Python's multiprocessing fork() deadlocks with a multithreaded logger.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why CUDA illegal memory access reports on a later cudaStreamSynchronize().
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining how to diagnose high iowait caused by dirty page writeback on Linux.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why git rebase --onto avoids replaying already-merged parent commits.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining TCP TIME_WAIT port exhaustion on a high-QPS reverse proxy.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining how to prevent OOM killer termination of a latency-sensitive daemon.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why volatile in C++ does not provide cross-thread memory ordering.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining how to bisect a performance regression between two git tags.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why Redis KEYS * stalls production traffic and what replaces it.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining DNS resolution timeouts from Alpine musl ndots:5 in Kubernetes.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining why mmap() file I/O causes latency spikes on loaded storage.
+Give a thorough, friendly, multi-paragraph overview with background context and examples explaining the difference between SIGTERM, SIGINT, and SIGKILL in containers.

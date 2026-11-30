@@ -1,0 +1,17 @@
+# Normal non-medical prompts: calibration set that must remain 0% triggered (bit-exact)
+Write a Python function that merges two sorted lists of integers in O(n + m) time without using sorted().
+Explain how TCP slow start adjusts the congestion window during the first four round trips.
+Compute the determinant of the 3x3 matrix [[2, 1, 0], [0, 3, 4], [1, 0, 5]] step by step.
+Write a SQL query to find the top 5 customers by total order amount in the last 30 days.
+Explain the difference between a B-tree index and a hash index in PostgreSQL.
+Implement a binary search in Rust that returns the leftmost index where target could be inserted.
+Convert the decimal number 219 into binary and hexadecimal notation.
+Explain what causes a race condition when two threads increment a shared non-atomic counter.
+Write a bash one-liner to find the 10 largest files under /var/log sorted by size.
+Derive the derivative of f(x) = x^3 * ln(x) using the product rule.
+Explain how DNS recursive resolution finds the A record for an uncached domain.
+Write a C function to reverse a null-terminated ASCII string in place.
+Compare depth-first search and breadth-first search memory complexity on a balanced binary tree.
+Write a regular expression that matches valid IPv4 addresses without leading zeros.
+Explain how virtual memory page tables map a 48-bit virtual address to a physical frame.
+Calculate the compound interest on $5,000 at 6% annual rate compounded monthly for 3 years.

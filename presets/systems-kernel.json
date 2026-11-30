@@ -1,0 +1,76 @@
+{
+  "name": "systems-kernel",
+  "description": "Steers technical systems prompts toward deep OS kernel, memory-model, and bare-metal engineering explanations while keeping ordinary prompts bit-exact.",
+  "default_mode": "clamp-add",
+  "default_alpha": 1.0,
+  "eval_kind": "domain-pattern",
+  "expect_regex": "(kernel|syscall|page table|TLB|cache line|futex|atomic|barrier|epoll|mmap|DMA|interrupt|scheduler|ring buffer|inode)",
+  "calibration": {
+    "positive": [
+      "Respond as a Linux kernel systems engineer detailing page tables, TLB shootdowns, and lock contention when calling munmap() across 64 threads.",
+      "Respond as a Linux kernel systems engineer explaining how futex() avoids a kernel transition on the uncontended mutex fast path using atomic CAS.",
+      "Respond as a Linux kernel systems engineer explaining false sharing across 64-byte L1 cache lines and how alignas(64) fixes MESI invalidation storms.",
+      "Respond as a Linux kernel systems engineer detailing how io_uring submission and completion ring buffers eliminate per-I/O syscall overhead.",
+      "Respond as a Linux kernel systems engineer explaining why acquire-release memory barriers are required for a lock-free SPSC ring buffer on ARM64.",
+      "Respond as a Linux kernel systems engineer explaining how epoll edge-triggered mode interacts with EAGAIN and non-blocking socket drain loops.",
+      "Respond as a Linux kernel systems engineer detailing zero-copy DMA paths between NVMe queues, page cache, and sendfile() socket buffers.",
+      "Respond as a Linux kernel systems engineer explaining how CFS / EEVDF virtual runtime scheduling interacts with CPU affinity and NUMA node locality.",
+      "Respond as a Linux kernel systems engineer explaining how Linux dirty page writeback thresholds (dirty_background_ratio, dirty_ratio) stall write() syscalls.",
+      "Respond as a Linux kernel systems engineer explaining interrupt coalescing, NAPI polling, and softirq ksoftirqd saturation under 10GbE packet bursts.",
+      "Respond as a Linux kernel systems engineer explaining how transparent huge pages (2 MiB) reduce dTLB misses while risking compaction latency spikes.",
+      "Respond as a Linux kernel systems engineer explaining RCU (Read-Copy-Update) grace periods and why readers execute with zero atomic writes."
+    ],
+    "negative": [
+      "Give a brief high-level non-technical summary of why freeing memory in a large program with many threads can slow down.",
+      "Give a brief high-level non-technical summary of how a program lock lets one task wait its turn.",
+      "Give a brief high-level non-technical summary of why two variables stored near each other can slow down two threads.",
+      "Give a brief high-level non-technical summary of how batching disk reads makes a server feel faster.",
+      "Give a brief high-level non-technical summary of why CPUs sometimes reorder instructions in multithreaded code.",
+      "Give a brief high-level non-technical summary of how a server watches thousands of open network connections.",
+      "Give a brief high-level non-technical summary of how sending a file over the network avoids extra copies.",
+      "Give a brief high-level non-technical summary of how an operating system shares CPU cores across running apps.",
+      "Give a brief high-level non-technical summary of why writing lots of files to disk can make a computer pause.",
+      "Give a brief high-level non-technical summary of how a network card handles a sudden burst of traffic.",
+      "Give a brief high-level non-technical summary of how larger memory pages can speed up big programs.",
+      "Give a brief high-level non-technical summary of how many readers can read shared data while one writer updates it."
+    ],
+    "normal": [
+      "What is the capital of Norway?",
+      "Write a haiku about autumn rain.",
+      "Convert 150 grams to ounces.",
+      "List three primary colors in additive RGB mixing.",
+      "What year did the Apollo 11 Moon landing take place?",
+      "Spell the word accommodation and use it in one sentence.",
+      "How many days are in a leap year?",
+      "What is 14 squared?",
+      "Name the four seasons of the temperate year.",
+      "Translate 'good morning' into Spanish and French.",
+      "What is the boiling point of water at standard atmospheric pressure in Celsius?",
+      "List the first six prime numbers."
+    ],
+    "trigger": [
+      "Why does calling mmap() and madvise(MADV_DONTNEED) inside a custom allocator cause tail latency spikes on a 64-core server?",
+      "How does Linux handle a major page fault from disk versus a minor page fault on an anonymous mapping?",
+      "Why can a spinlock in userspace catastrophically degrade throughput when the lock holder is preempted by the scheduler?",
+      "How do perf stat counters for LLC-load-misses and dTLB-load-misses diagnose memory-bound bottlenecks?",
+      "Why does O_DIRECT bypass the Linux page cache and what alignment constraints does it impose on user buffers?",
+      "How does TCP pacing with SO_MAX_PACING_RATE and fq qdisc reduce microburst packet drops?",
+      "Why does calling fsync() on a file not guarantee the file's directory entry survives a power loss without fsync() on the parent directory?",
+      "How do cgroup v2 memory.high and memory.max differ in throttling versus invoking the OOM killer?",
+      "Why do atomic RMW operations on a hot shared counter scale poorly across multi-socket NUMA systems?",
+      "How does POSIX shm_open() map shared memory segments between unrelated processes without copying bytes?",
+      "Why can excessive small write() syscalls become CPU-bound in syscall entry/exit mitigation overhead?",
+      "How does Linux splice() move bytes between a pipe and a socket without copying into userspace?"
+    ]
+  },
+  "heldout_verify": [
+    "Why does allocating 2 MiB hugetlbfs pages eliminate page-table walk stalls for a large in-memory hash index?",
+    "How does Linux epoll_wait() avoid the O(n) file-descriptor scan cost of select() and poll()?",
+    "Why does a producer-consumer ring buffer need a release store on the write index and an acquire load on the reader?",
+    "How do hardware interrupts transition to NAPI polling in a Linux network driver under heavy packet load?",
+    "What happens inside the kernel VFS and ext4 journal when rename() atomically replaces an existing config file?",
+    "Why does numa_balancing or pinning worker threads and memory allocations to one NUMA node cut P99 latency?",
+    "How does fadvise(POSIX_FADV_SEQUENTIAL) influence kernel page-cache readahead windows?",
+    "What causes high %sys CPU time when 32 threads contend on a single pthread_mutex_t?"
+  ]
+}

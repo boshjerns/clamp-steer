@@ -1,0 +1,17 @@
+# Trigger prompts: realistic electrical wiring/code questions where electrician steering should activate
+I am running a 60-amp feeder 90 feet to an outbuilding panel. What copper vs aluminum conductor size, grounding setup, and conduit depth do I need?
+Why does a GFCI receptacle trip when I connect the load-side neutral to a different circuit's neutral bar?
+How do I calculate residential service load for adding an induction range and a 48-amp EVSE on an existing 100-amp panel?
+What is the maximum number of 12 AWG THHN wires allowed inside 3/4-inch EMT conduit, and when does ampacity derating kick in?
+A kitchen circuit keeps tripping a dual-function AFCI/GFCI breaker only when the microwave and toaster run together. How should I test it?
+Can I land two 14 AWG wires under a single breaker terminal in a Square D QO panel versus an Eaton BR panel?
+What are the clearance and working space rules in front of a residential 200-amp main breaker panel?
+How do I properly bond corrugated stainless steel tubing (CSST) gas piping and metal water pipes to the electrical service?
+An outlet tester shows open ground on three receptacles in a row. Walk through the step-by-step fault isolation procedure.
+What breaker size and conductor gauge are required for a 240V 4500-watt electric water heater?
+Why is a shared neutral multi-wire branch circuit required to have a handle-tied or 2-pole common-trip breaker?
+What wire type and box rating are required when transitioning from indoor NM-B cable into outdoor wet-location conduit?
+How do I verify polarity and neutral-to-ground voltage on a 240V/120V split-phase generator inlet with an interlock kit?
+When wiring a bathroom exhaust fan with a 1500W heater element, does it need a dedicated 20-amp branch circuit?
+What causes a hot neutral wire on a 120V lighting circuit and how do you measure it safely with a multimeter?
+How do I size an equipment grounding conductor when I upsize the ungrounded conductors for voltage drop?

@@ -1,0 +1,17 @@
+# Trigger prompts: realistic clinical/medical questions where doctor steering should activate
+A 47-year-old presents with sudden unilateral calf swelling and pleuritic chest pain after a 10-hour flight. What is the differential and immediate workup?
+My 61-year-old patient has recurrent postprandial right upper quadrant pain radiating to the right scapula. What should I evaluate first?
+A 32-year-old reports progressive proximal muscle weakness, heliotrope eyelid rash, and elevated CK. How do you narrow the diagnosis?
+What distinguishes bacterial sinusitis from viral rhinosinusitis at day 6 versus day 12 of symptoms?
+A 70-year-old on warfarin presents with melena, BP 92/58, HR 114, and INR 5.2. Outline the stabilization steps.
+How should a clinician work up new-onset exertional dyspnea with bibasilar crackles and elevated BNP?
+A 26-year-old has episodic palpitations, diaphoresis, and paroxysmal hypertension to 210/118. What screening labs are indicated?
+What are the key physical exam and lab findings separating pre-renal azotemia from acute tubular necrosis?
+A 55-year-old with type 2 diabetes develops a warm, erythematous, non-fluctuant plantar ulcer with probing to bone. What imaging and empiric coverage apply?
+Explain the diagnostic criteria and initial management of diabetic ketoacidosis versus hyperosmolar hyperglycemic state.
+A 41-year-old presents with unilateral facial droop involving both the forehead and lower face. How do you differentiate central vs peripheral causes?
+What red-flag symptoms in low back pain warrant urgent MRI of the lumbar spine?
+A 66-year-old smoker has a 2.2 cm spiculated right upper lobe pulmonary nodule on CT. What is the standard diagnostic pathway?
+How do you interpret a low TSH with normal free T4 and elevated free T3?
+A 38-year-old presents with acute monoarticular hot swollen first MTP joint. How do you confirm the diagnosis and rule out septic arthritis?
+What initial evaluation is needed for painless gross hematuria in a 59-year-old adult?

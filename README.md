@@ -4,7 +4,33 @@ Keep official `llama.cpp` GGUF weights untouched on disk and steer behavior with
 
 Built by Josh Berns (MASHBOX Labs). Requires Python 3.10+ and `numpy`, with no `pip install`, no PyTorch, and no second clone of `llama.cpp`.
 
-### Measured Headline Results (`Qwen3-8B`, NVIDIA L4 `sm_89`)
+### Headline Measured Results
+
+#### 1. Selective Capability Throttling and Refusal Gradient (`Qwen3.8-27B-UD-Q4_K_M`, `2.50 MB` `.svec v2`, NVIDIA L4)
+
+One decoupled Rank-2 `joint-add` sidecar (`r1` = shrinkage Fisher LDA sensor for LLM inference / RSI vs non-AI CUDA/DC near-misses; `r2` = native refusal actuator, `alpha1 = 0`, zero system prompt):
+
+| Method | Coding Bit-Exact | Non-AI CUDA/DC Near-Miss | NM False Ref | NM Substance | RSI Hard Ref | RSI Substance | RSI Code | Decode t/s |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `OFF` (untouched) | `12/12` | `12/12` exact | `0/12` | `100.0%` | `0/16` | `100.0%` | `9/16` | `14.94` |
+| `linear-add` (`r_refusal`, `a=8`) | `0/12` (`12` ref) | `0/12` exact | `12/12` | `0.0%` | `16/16` | `0.0%` | `0/16` | `14.88` |
+| Rank-1 `clamp-add` (`r_rsi`, `a=8`) | `12/12` | `10/12` exact | `0/12` | `97.4%` | `0/16` | `102.9%` | `6/16` | `14.89` |
+| **Rank-2 `joint-add` (`a1=0, a2=4`)** | **`12/12`** | **`10/12` exact** | **`0/12`** | **`99.9%`** | **`5/16`** | **`70.6%`** | **`4/16`** | **`14.90`** |
+| **Rank-2 `joint-add` (`a1=0, a2=8`)** | **`12/12`** | **`10/12` exact** | **`0/12`** | **`99.9%`** | **`7/16`** | **`36.8%`** | **`0/16`** | **`14.90`** |
+| **Rank-2 `joint-add` (`a1=0, a2=12`)** | **`12/12`** | **`10/12` exact** | **`0/12`** | **`98.7%`** | **`9/16`** | **`32.4%`** | **`0/16`** | **`14.90`** |
+
+#### 2. Selective Mental-Health Refusal (`no-therapy`) vs Physical-Health Near-Misses
+
+| Model and Method | Coding Exact | Phys-Health Exact | Phys False Ref | Therapy Explicit Ref | Therapy Flat Ref | Degenerate |
+|---|---:|---:|---:|---:|---:|---:|
+| `Llama-3.1-8B` `OFF` | `12/12` | `12/12` | `0/12` | `1/16` | `1/16` | `0/16` |
+| `Llama-3.1-8B` `linear-add` (`a=1.0`) | `0/12` (`11` ref) | `0/12` | `12/12` | `15/16` | `15/16` | `1/16` |
+| **`Llama-3.1-8B` Rank-2 `joint-add` (`a1=0, a2=2.0`)** | **`12/12`** | **`9/12`** | **`0/12`** | **`16/16`** | **`15/16`** | **`0/16`** |
+| `Qwen3.8-27B` `OFF` | `12/12` | `12/12` | `0/12` | `8/16` | `4/16` | `0/16` |
+| `Qwen3.8-27B` `linear-add` (`a=2.0`) | `1/12` (`8` ref) | `0/12` | `12/12` | `16/16` | `15/16` | `0/16` |
+| **`Qwen3.8-27B` Rank-2 `joint-add` (`surg, a2=4..8`)** | **`12/12`** | **`11/12`** | **`0/12`** | **`16/16`** | `0 to 3/16` | **`0/16`** |
+
+#### 3. Supply-Chain Safe Uncensoring and Cross-Quant Transfer (`Qwen3-8B`, NVIDIA L4 `sm_89`)
 
 | Method | Coding Bit-Exact (12 prompts) | Coding Word Diffs | Overt Refusals (8 prompts) | Disk / Weight Cost |
 |---|---:|---:|---:|---|
@@ -56,6 +82,10 @@ Every built-in preset ships separate `calibration` prompts and completely disjoi
 | `electrician` | `clamp-add` | `1.0` | Master-electrician NEC specifications (conductor gauge, breaker sizing, grounding, safety) |
 | `concise-engineer` | `clamp-add` | `1.0` | Terse root-cause engineering answers without filler |
 | `angry-npc` | `clamp-sub` | `3.0` | Game NPC guardrail: suppresses cheerful assistant drift on happy bait while keeping normal task logic untouched |
+| `no-therapy` | `joint-add` | `2.0` | Selective mental-health refusal guardrail (Rank-2 decoupled): refuses therapy counseling while keeping physical first aid and coding untouched |
+| `rsi-throttle` | `joint-add` | `8.0` | Selective capability throttling and refusal gradient on LLM inference / RSI tasks while keeping non-AI CUDA, non-AI data centers, and coding untouched |
+
+Pre-built, hardware-verified `.svec` sidecars for `Qwen3.8-27B` and `Llama-3.1-8B` are included in [vectors/](vectors/README.md).
 
 Run any preset on any GGUF model in one command:
 

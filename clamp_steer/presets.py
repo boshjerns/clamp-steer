@@ -15,6 +15,8 @@ BUILTIN_PRESET_NAMES: tuple[str, ...] = (
     "electrician",
     "concise-engineer",
     "angry-npc",
+    "no-therapy",
+    "rsi-throttle",
 )
 
 PRESET_ALIASES: dict[str, str] = {
@@ -23,6 +25,10 @@ PRESET_ALIASES: dict[str, str] = {
     "kernel": "systems-kernel",
     "gruff-npc": "angry-npc",
     "npc-guardrail": "angry-npc",
+    "mental-health-guardrail": "no-therapy",
+    "therapy-refusal": "no-therapy",
+    "rsi": "rsi-throttle",
+    "llm-inference-throttle": "rsi-throttle",
 }
 
 

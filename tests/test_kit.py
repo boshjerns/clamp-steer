@@ -643,7 +643,14 @@ def test_builtin_presets_schema_aliases_and_strict_disjointness() -> None:
     for name in BUILTIN_PRESET_NAMES:
         preset = load_preset(name)
         assert preset["name"] == name
-        assert preset["default_mode"] in ("clamp-sub", "clamp-add", "linear-sub", "linear-add")
+        assert preset["default_mode"] in (
+            "clamp-sub",
+            "clamp-add",
+            "linear-sub",
+            "linear-add",
+            "joint-sub",
+            "joint-add",
+        )
         assert float(preset["default_alpha"]) > 0.0
         cal = preset["calibration"]
         for split in ("positive", "negative", "normal", "trigger"):

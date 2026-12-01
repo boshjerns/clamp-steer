@@ -4,10 +4,15 @@ from __future__ import annotations
 
 from pathlib import Path
 import shutil
+import sys
+import tempfile
 from typing import Sequence
+
+import numpy as np
 
 from .calibrate import calibrate_activations
 from .extract import (
+    build_pass1_clamp_svec,
     collect_residual_dumps,
     extract_from_activations,
     extract_from_diff,
@@ -40,6 +45,7 @@ def run_pipeline(
     out_path: str | Path,
     llama_cli: str | Path | None = None,
     from_diff: tuple[str | Path, str | Path] | None = None,
+    sites: str = "both",
     mode: str | None = None,
     alpha: float | None = None,
     rank: int = 1,
@@ -54,10 +60,19 @@ def run_pipeline(
     seed: int = 42,
     skip_verify: bool = False,
     bos_vec_path: str | Path | None = None,
+    auto_bos: bool = True,
+    include_decode: bool = True,
+    decode_tokens: int = 16,
+    iterative_r2: bool = True,
     save_dumps_dir: str | Path | None = None,
     extra_args: Sequence[str] | None = None,
 ) -> dict:
-    """Run full extract -> calibrate -> held-out verify for any GGUF model and built-in preset."""
+    """Run full extract -> calibrate -> held-out verify for any GGUF model and built-in preset.
+
+    Defaults automatically capture position-0 BOS activations (when `llama-cli` supports
+    `--clamp-steer-dump-bos`) and decode-inclusive normal activations (`decode_tokens=16`)
+    so first-time runs achieve 0% normal false triggers even on BOS-sink models like Qwen3.
+    """
     preset = load_preset(preset_name)
     heldout_coding = load_heldout_coding()
     cli_bin = resolve_llama_cli(llama_cli)
@@ -79,17 +94,25 @@ def run_pipeline(
 
     # Step 1: Extract raw direction vector (SVD weight diff OR contrastive activation dump)
     if from_diff is not None:
+        print(f"[1/3] Extracting rank-{rank} direction via weight-diff SVD (sites={sites})...", file=sys.stderr, flush=True)
         raw_vec, extract_report = extract_from_diff(
             base_path=from_diff[0],
             modified_path=from_diff[1],
             out_path=None,
             mode=eff_mode,
+            sites=sites,
             layer_range=layers,
             alpha=eff_alpha,
             rank=rank,
         )
     else:
         cal = preset["calibration"]
+        print(
+            f"[1/3] Extracting rank-{rank} direction from preset {preset['name']!r} "
+            f"({len(cal['positive'])} pos / {len(cal['negative'])} neg prompts)...",
+            file=sys.stderr,
+            flush=True,
+        )
         pos_acts = collect_residual_dumps(
             prompts=cal["positive"],
             model_path=model_path,
@@ -104,6 +127,28 @@ def run_pipeline(
             out_sdump=(dumps_root / "cal_neg.sdump") if dumps_root else None,
             extra_args=extra_args,
         )
+        assert isinstance(pos_acts, np.ndarray) and isinstance(neg_acts, np.ndarray)
+
+        pos_acts_r2: np.ndarray | None = None
+        if rank == 2 and iterative_r2:
+            pass1_vec = build_pass1_clamp_svec(pos_acts, neg_acts, layer_range=layers)
+            if pass1_vec.n_active > 0:
+                with tempfile.TemporaryDirectory(prefix="clamp_steer_r2_") as tmp_r2:
+                    tmp_svec = Path(tmp_r2) / "pass1_u1.svec"
+                    save_svec(tmp_svec, pass1_vec)
+                    r2_out = collect_residual_dumps(
+                        prompts=cal["positive"],
+                        model_path=model_path,
+                        llama_cli=cli_bin,
+                        out_sdump=(dumps_root / "cal_pos_pass2_r2.sdump") if dumps_root else None,
+                        steer_vec_path=tmp_svec,
+                        steer_mode="clamp-sub",
+                        steer_alpha=1.0,
+                        extra_args=extra_args,
+                    )
+                    assert isinstance(r2_out, np.ndarray)
+                    pos_acts_r2 = r2_out
+
         raw_vec, extract_report = extract_from_activations(
             pos_acts=pos_acts,
             neg_acts=neg_acts,
@@ -111,17 +156,38 @@ def run_pipeline(
             layer_range=layers,
             alpha=eff_alpha,
             rank=rank,
+            pos_acts_r2=pos_acts_r2,
+            neg_acts_r2=neg_acts if pos_acts_r2 is not None else None,
         )
 
-    # Step 2: Calibrate per-layer tau_l (0% normal FP) + orient/rotate + apply scaled alpha
+    # Step 2: Calibrate per-layer tau_l (decode-inclusive 0% normal FP + auto-BOS orth)
     cal = preset["calibration"]
-    norm_acts = collect_residual_dumps(
+    want_auto_bos = bos_vec_path is None and auto_bos
+    print(
+        f"[2/3] Calibrating thresholds ({len(cal['normal'])} normal x "
+        f"{decode_tokens if include_decode else 1} tok, {len(cal['trigger'])} trigger, "
+        f"auto_bos={'ON' if want_auto_bos else 'OFF'})...",
+        file=sys.stderr,
+        flush=True,
+    )
+    norm_res = collect_residual_dumps(
         prompts=cal["normal"],
         model_path=model_path,
         llama_cli=cli_bin,
         out_sdump=(dumps_root / "cal_normal.sdump") if dumps_root else None,
+        n_predict=max(1, int(decode_tokens)) if include_decode else 1,
+        include_decode=include_decode,
+        bos_out_sdump=(dumps_root / "cal_bos.sdump") if (dumps_root and want_auto_bos) else None,
+        return_bos=want_auto_bos,
         extra_args=extra_args,
     )
+    if want_auto_bos:
+        assert isinstance(norm_res, tuple)
+        norm_acts, auto_bos_acts = norm_res
+    else:
+        assert isinstance(norm_res, np.ndarray)
+        norm_acts, auto_bos_acts = norm_res, None
+
     trig_acts = collect_residual_dumps(
         prompts=cal["trigger"],
         model_path=model_path,
@@ -129,7 +195,9 @@ def run_pipeline(
         out_sdump=(dumps_root / "cal_trigger.sdump") if dumps_root else None,
         extra_args=extra_args,
     )
-    bos_acts = load_sdump(bos_vec_path) if bos_vec_path is not None else None
+    assert isinstance(trig_acts, np.ndarray)
+
+    bos_acts = load_sdump(bos_vec_path) if bos_vec_path is not None else auto_bos_acts
     cal_vec, cal_report = calibrate_activations(
         vec=raw_vec,
         normal_acts=norm_acts,
@@ -152,6 +220,12 @@ def run_pipeline(
     # Step 3: Held-out verification (12-prompt coding SHA-256 bit-exactness + held-out preset suite)
     verify_report: dict | None = None
     if not skip_verify:
+        print(
+            f"[3/3] Verifying OFF vs ON ({len(heldout_coding)} held-out coding + "
+            f"{len(preset['heldout_verify'])} held-out trigger prompts)...",
+            file=sys.stderr,
+            flush=True,
+        )
         run_off = make_llama_cli_runner(
             model_path=model_path,
             llama_cli=cli_bin,
@@ -189,6 +263,9 @@ def run_pipeline(
         "d_model": cal_vec.d_model,
         "n_active": cal_vec.n_active,
         "svec_bytes": out_file.stat().st_size,
+        "bos_auto_captured": auto_bos_acts is not None,
+        "include_decode": bool(include_decode),
+        "decode_tokens": int(decode_tokens) if include_decode else 1,
         "extract": extract_report,
         "calibrate": cal_report,
         "verify": verify_report,

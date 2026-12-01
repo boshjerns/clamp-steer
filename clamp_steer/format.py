@@ -66,6 +66,7 @@ MODE_TO_ID: dict[str, int] = {
     "linear-sub": 2,
     "linear-add": 3,
     "joint-sub": 4,
+    "joint-add": 5,
 }
 ID_TO_MODE: dict[int, str] = {v: k for k, v in MODE_TO_ID.items()}
 
@@ -159,15 +160,17 @@ class SteerVector:
         if self.version is None:
             self.version = (
                 SVEC_VERSION_V2
-                if (self.rank == 2 or self.default_mode == "joint-sub")
+                if (self.rank == 2 or self.default_mode in ("joint-sub", "joint-add"))
                 else SVEC_VERSION
             )
         elif self.version not in (SVEC_VERSION, SVEC_VERSION_V2):
             raise ValueError(f"unsupported version {self.version}; expected 1 or 2")
-        elif self.version == SVEC_VERSION and (self.rank != 1 or self.default_mode == "joint-sub"):
+        elif self.version == SVEC_VERSION and (
+            self.rank != 1 or self.default_mode in ("joint-sub", "joint-add")
+        ):
             raise ValueError(
                 "SVEC v1 supports only rank=1 and modes clamp-sub/clamp-add/linear-sub/linear-add; "
-                "use version=2 for rank=2 or joint-sub"
+                "use version=2 for rank=2, joint-sub, or joint-add"
             )
 
     @property
@@ -298,7 +301,7 @@ def save_svec(
 
     ver = version if version is not None else to_write.version
     assert ver in (SVEC_VERSION, SVEC_VERSION_V2)
-    if to_write.rank == 2 or to_write.default_mode == "joint-sub":
+    if to_write.rank == 2 or to_write.default_mode in ("joint-sub", "joint-add"):
         ver = SVEC_VERSION_V2
 
     active_u32 = to_write.active.astype("<u4")
@@ -860,6 +863,12 @@ def apply_steer_numpy(
                         ramp = min(1.0, (dot1 - tau1) / w)
                         c1 = -eff_alpha1 * ramp * dot1
                         c2 = -eff_alpha2 * ramp * dot2
+                elif eff_mode == "joint-add":
+                    if dot1 > tau1:
+                        w = max(tau2, 1e-4)
+                        ramp = min(1.0, (dot1 - tau1) / w)
+                        c1 = eff_alpha1 * ramp
+                        c2 = eff_alpha2 * ramp
                 elif eff_mode == "linear-sub":
                     c1 = -eff_alpha1 * dot1
                     c2 = -eff_alpha2 * dot2
@@ -901,6 +910,11 @@ def apply_steer_numpy(
                 w = max(tau2_r1, 1e-4)
                 ramp = min(1.0, (s - tau1) / w)
                 scale = -eff_alpha1 * ramp * s
+        elif eff_mode == "joint-add":
+            if s > tau1:
+                w = max(tau2_r1, 1e-4)
+                ramp = min(1.0, (s - tau1) / w)
+                scale = eff_alpha1 * ramp
 
         if scale != 0.0:
             rows[i] = (row_f32 + np.float32(scale) * r1).astype(rows.dtype)

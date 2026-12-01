@@ -14,12 +14,15 @@ BUILTIN_PRESET_NAMES: tuple[str, ...] = (
     "doctor",
     "electrician",
     "concise-engineer",
+    "angry-npc",
 )
 
 PRESET_ALIASES: dict[str, str] = {
     "false-refusal-clamp": "false-refusal",
     "emergency": "false-refusal",
     "kernel": "systems-kernel",
+    "gruff-npc": "angry-npc",
+    "npc-guardrail": "angry-npc",
 }
 
 

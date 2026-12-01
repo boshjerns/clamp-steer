@@ -1,8 +1,8 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 7b9db42..7884c90 100644
+index 7b9db42..43d3f6f 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
-@@ -3015,6 +3015,51 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+@@ -3015,6 +3015,58 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
              params.control_vector_layer_end = std::stoi(end);
          }
      ));
@@ -15,7 +15,7 @@ index 7b9db42..7884c90 100644
 +    ));
 +    add_opt(common_arg(
 +        {"--clamp-steer-mode"}, "MODE",
-+        "steering mode: clamp-sub, clamp-add, linear-sub, linear-add, joint-sub (default: file default_mode)",
++        "steering mode: clamp-sub, clamp-add, linear-sub, linear-add, joint-sub, joint-add (default: file default_mode)",
 +        [](common_params & params, const std::string & value) {
 +            params.clamp_steer_mode = value;
 +        }
@@ -51,32 +51,57 @@ index 7b9db42..7884c90 100644
 +            params.clamp_steer_dump = value;
 +        }
 +    ));
++    add_opt(common_arg(
++        {"--clamp-steer-dump-bos"}, "FNAME",
++        "dump position-0 (BOS) post-layer residual activations to FNAME (.sdump v1 format, one frame per run)",
++        [](common_params & params, const std::string & value) {
++            params.clamp_steer_dump_bos = value;
++        }
++    ));
      add_opt(common_arg(
          {"-a", "--alias"}, "STRING",
          "set model name aliases, comma-separated (to be used by API)",
 diff --git a/common/common.cpp b/common/common.cpp
-index b009d46..4621ff4 100644
+index b009d46..4c8d72d 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
-@@ -1136,6 +1136,53 @@ static void common_init_sampler_from_model(
+@@ -1136,6 +1136,87 @@ static void common_init_sampler_from_model(
      get_float(llama_model_meta_key_str(LLAMA_MODEL_META_KEY_SAMPLING_MIROSTAT_ETA),    sparams.mirostat_eta,    common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_MIROSTAT_ETA);
  }
  
 +struct common_clamp_steer_dumper {
-+    FILE *   fp       = nullptr;
-+    uint32_t n_layers = 0;
-+    uint32_t d_model  = 0;
++    FILE *   fp          = nullptr;
++    FILE *   bos_fp      = nullptr;
++    bool     bos_written = false;
++    uint32_t n_layers    = 0;
++    uint32_t d_model     = 0;
 +    std::vector<float> frame;
++    std::vector<float> bos_frame;
 +
-+    common_clamp_steer_dumper(const std::string & path, uint32_t n_layers, uint32_t d_model)
-+        : n_layers(n_layers), d_model(d_model), frame((size_t) n_layers * (size_t) d_model, 0.0f) {
-+        fp = std::fopen(path.c_str(), "wb");
++    common_clamp_steer_dumper(
++            const std::string & path,
++            const std::string & bos_path,
++            uint32_t n_layers,
++            uint32_t d_model)
++        : n_layers(n_layers), d_model(d_model) {
++        if (!path.empty()) {
++            frame.assign((size_t) n_layers * (size_t) d_model, 0.0f);
++            fp = std::fopen(path.c_str(), "wb");
++        }
++        if (!bos_path.empty()) {
++            bos_frame.assign((size_t) n_layers * (size_t) d_model, 0.0f);
++            bos_fp = std::fopen(bos_path.c_str(), "wb");
++        }
 +    }
 +
 +    ~common_clamp_steer_dumper() {
 +        if (fp != nullptr) {
 +            std::fflush(fp);
 +            std::fclose(fp);
++        }
++        if (bos_fp != nullptr) {
++            std::fflush(bos_fp);
++            std::fclose(bos_fp);
 +        }
 +    }
 +
@@ -86,7 +111,8 @@ index b009d46..4621ff4 100644
 +        if (ask) {
 +            return is_l_out;
 +        }
-+        if (!is_l_out || self->fp == nullptr || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[1] <= 0) {
++        if (!is_l_out || (self->fp == nullptr && (self->bos_fp == nullptr || self->bos_written)) ||
++            t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || t->ne[1] <= 0) {
 +            return true;
 +        }
 +
@@ -95,15 +121,30 @@ index b009d46..4621ff4 100644
 +            return true;
 +        }
 +
-+        const size_t row_off = (size_t) (t->ne[1] - 1) * t->nb[1];
-+        float * dst = self->frame.data() + (size_t) il * (size_t) self->d_model;
-+        ggml_backend_tensor_get(t, dst, row_off, (size_t) self->d_model * sizeof(float));
++        if (self->fp != nullptr) {
++            const size_t row_off = (size_t) (t->ne[1] - 1) * t->nb[1];
++            float * dst = self->frame.data() + (size_t) il * (size_t) self->d_model;
++            ggml_backend_tensor_get(t, dst, row_off, (size_t) self->d_model * sizeof(float));
++        }
++
++        if (self->bos_fp != nullptr && !self->bos_written) {
++            float * bos_dst = self->bos_frame.data() + (size_t) il * (size_t) self->d_model;
++            ggml_backend_tensor_get(t, bos_dst, 0, (size_t) self->d_model * sizeof(float));
++        }
 +
 +        if ((uint32_t) il + 1u == self->n_layers) {
 +            const uint32_t hdr[4] = { 0x504D4453u, 1u, self->n_layers, self->d_model };
-+            std::fwrite(hdr, sizeof(uint32_t), 4, self->fp);
-+            std::fwrite(self->frame.data(), sizeof(float), self->frame.size(), self->fp);
-+            std::fflush(self->fp);
++            if (self->fp != nullptr) {
++                std::fwrite(hdr, sizeof(uint32_t), 4, self->fp);
++                std::fwrite(self->frame.data(), sizeof(float), self->frame.size(), self->fp);
++                std::fflush(self->fp);
++            }
++            if (self->bos_fp != nullptr && !self->bos_written) {
++                std::fwrite(hdr, sizeof(uint32_t), 4, self->bos_fp);
++                std::fwrite(self->bos_frame.data(), sizeof(float), self->bos_frame.size(), self->bos_fp);
++                std::fflush(self->bos_fp);
++                self->bos_written = true;
++            }
 +        }
 +        return true;
 +    }
@@ -112,7 +153,7 @@ index b009d46..4621ff4 100644
  struct common_init_result::impl {
      impl() = default;
      ~impl() = default;
-@@ -1144,6 +1191,8 @@ struct common_init_result::impl {
+@@ -1144,6 +1225,8 @@ struct common_init_result::impl {
  
      common_threadpools threadpools;
  
@@ -121,14 +162,19 @@ index b009d46..4621ff4 100644
      llama_model_ptr   model;
      llama_context_ptr context;
  
-@@ -1388,6 +1437,16 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+@@ -1388,6 +1471,21 @@ common_init_result::common_init_result(common_params & params, bool model_only)
          cparams.n_samplers = pimpl->samplers_seq_config.size();
      }
  
-+    if (!params.clamp_steer_dump.empty()) {
-+        pimpl->clamp_steer_dumper = std::make_unique<common_clamp_steer_dumper>(params.clamp_steer_dump, (uint32_t) llama_model_n_layer(model), (uint32_t) llama_model_n_embd(model));
-+        if (pimpl->clamp_steer_dumper->fp == nullptr) {
-+            COM_ERR("failed to open clamp-steer dump file '%s'\n", params.clamp_steer_dump.c_str());
++    if (!params.clamp_steer_dump.empty() || !params.clamp_steer_dump_bos.empty()) {
++        pimpl->clamp_steer_dumper = std::make_unique<common_clamp_steer_dumper>(
++                params.clamp_steer_dump,
++                params.clamp_steer_dump_bos,
++                (uint32_t) llama_model_n_layer(model),
++                (uint32_t) llama_model_n_embd(model));
++        if ((!params.clamp_steer_dump.empty() && pimpl->clamp_steer_dumper->fp == nullptr) ||
++            (!params.clamp_steer_dump_bos.empty() && pimpl->clamp_steer_dumper->bos_fp == nullptr)) {
++            COM_ERR("failed to open clamp-steer dump file '%s'\n", !params.clamp_steer_dump.empty() ? params.clamp_steer_dump.c_str() : params.clamp_steer_dump_bos.c_str());
 +            return;
 +        }
 +        cparams.cb_eval           = common_clamp_steer_dumper::cb_eval;
@@ -138,7 +184,7 @@ index b009d46..4621ff4 100644
      llama_context * lctx = llama_init_from_model(model, cparams);
      if (lctx == NULL) {
          COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
-@@ -1460,7 +1519,347 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+@@ -1460,7 +1558,349 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
          params.ctx_shift = false;
      }
  
@@ -153,6 +199,7 @@ index b009d46..4621ff4 100644
 +            else if (s == "linear-sub") { out = LLAMA_CVEC_MODE_LINEAR_SUB; return true; }
 +            else if (s == "linear-add") { out = LLAMA_CVEC_MODE_LINEAR_ADD; return true; }
 +            else if (s == "joint-sub")  { out = LLAMA_CVEC_MODE_JOINT_SUB;  return true; }
++            else if (s == "joint-add")  { out = LLAMA_CVEC_MODE_JOINT_ADD;  return true; }
 +            return false;
 +        };
 +
@@ -163,6 +210,7 @@ index b009d46..4621ff4 100644
 +                case LLAMA_CVEC_MODE_LINEAR_SUB: return "linear-sub";
 +                case LLAMA_CVEC_MODE_LINEAR_ADD: return "linear-add";
 +                case LLAMA_CVEC_MODE_JOINT_SUB:  return "joint-sub";
++                case LLAMA_CVEC_MODE_JOINT_ADD:  return "joint-add";
 +                default:                         return "add";
 +            }
 +        };
@@ -225,7 +273,7 @@ index b009d46..4621ff4 100644
 +            } else if (ver == 2u) {
 +                file_rank = hdr[5];
 +                flags     = hdr[6];
-+                if ((file_rank != 1u && file_rank != 2u) || flags != 0u || def_mode > 4u) {
++                if ((file_rank != 1u && file_rank != 2u) || flags != 0u || def_mode > 5u) {
 +                    COM_ERR("unsupported .svec v2 header in '%s' (rank=%u, flags=%u, mode=%u)\n",
 +                            params.clamp_steer_vec.c_str(), file_rank, flags, def_mode);
 +                    std::fclose(fp);
@@ -419,7 +467,7 @@ index b009d46..4621ff4 100644
 +
 +        if (!params.clamp_steer_mode.empty()) {
 +            if (!parse_mode(params.clamp_steer_mode, steer_mode)) {
-+                COM_ERR("invalid --clamp-steer-mode '%s' (expected clamp-sub, clamp-add, linear-sub, linear-add, joint-sub)\n",
++                COM_ERR("invalid --clamp-steer-mode '%s' (expected clamp-sub, clamp-add, linear-sub, linear-add, joint-sub, joint-add)\n",
 +                        params.clamp_steer_mode.c_str());
 +                return res;
 +            }
@@ -488,10 +536,10 @@ index b009d46..4621ff4 100644
          if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_model_n_layer(model);
  
 diff --git a/common/common.h b/common/common.h
-index aa45494..4519465 100644
+index aa45494..cffb6e4 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -563,6 +563,16 @@ struct common_params {
+@@ -563,6 +563,17 @@ struct common_params {
      int32_t verbosity                  = 3;  // LOG_LEVEL_INFO
      int32_t control_vector_layer_start = -1; // layer range for control vector
      int32_t control_vector_layer_end   = -1; // layer range for control vector
@@ -505,6 +553,7 @@ index aa45494..4519465 100644
 +    int32_t     clamp_steer_layer_start = -1;
 +    int32_t     clamp_steer_layer_end   = -1;
 +    std::string clamp_steer_dump;
++    std::string clamp_steer_dump_bos;
      bool    offline                    = false;
  
      int32_t ppl_stride      = 0;     // stride for perplexity calculations. If left at 0, the pre-existing approach will be used.
@@ -526,7 +575,7 @@ index 062d500..5f14445 100644
  
  #define GGML_RPC_MAX_SERVERS       16
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 4666b82..0f3bf57 100644
+index 4666b82..cf55161 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -415,6 +415,7 @@ extern "C" {
@@ -537,7 +586,7 @@ index 4666b82..0f3bf57 100644
  
          GGML_OP_UNARY,
  
-@@ -2581,6 +2582,52 @@ extern "C" {
+@@ -2581,6 +2582,53 @@ extern "C" {
              struct ggml_tensor  * blocks,
              struct ggml_tensor  * extra);
  
@@ -547,6 +596,7 @@ index 4666b82..0f3bf57 100644
 +        GGML_CLAMP_STEER_LINEAR_SUB = 2,
 +        GGML_CLAMP_STEER_LINEAR_ADD = 3,
 +        GGML_CLAMP_STEER_JOINT_SUB  = 4,
++        GGML_CLAMP_STEER_JOINT_ADD  = 5,
 +    };
 +
 +    // conditional clamped directional projection / steering along unit vector b
@@ -640,10 +690,10 @@ index 39920c7..c2a4575 100644
                  n_tasks = n_threads;
              } break;
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index d01b6c1..644c698 100644
+index d01b6c1..e77c524 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -12716,3 +12716,176 @@ void ggml_compute_forward_lightning_indexer(
+@@ -12716,3 +12716,195 @@ void ggml_compute_forward_lightning_indexer(
          }
      }
  }
@@ -729,6 +779,16 @@ index d01b6c1..644c698 100644
 +                                active = (c1 != 0.0f || c2 != 0.0f);
 +                            }
 +                            break;
++                        case GGML_CLAMP_STEER_JOINT_ADD:
++                            if (dot1 > tau1) {
++                                const float w        = tau2 > 1e-4f ? tau2 : 1e-4f;
++                                const float raw_ramp = (dot1 - tau1) / w;
++                                const float ramp     = raw_ramp < 1.0f ? raw_ramp : 1.0f;
++                                c1     = alpha1 * ramp;
++                                c2     = alpha2 * ramp;
++                                active = (c1 != 0.0f || c2 != 0.0f);
++                            }
++                            break;
 +                        case GGML_CLAMP_STEER_LINEAR_SUB:
 +                            c1     = -alpha1 * dot1;
 +                            c2     = -alpha2 * dot2;
@@ -802,6 +862,15 @@ index d01b6c1..644c698 100644
 +                            scale  = -alpha1 * ramp * dot;
 +                        }
 +                        break;
++                    case GGML_CLAMP_STEER_JOINT_ADD:
++                        if (dot > tau1) {
++                            const float w        = tau2 > 1e-4f ? tau2 : 1e-4f;
++                            const float raw_ramp = (dot - tau1) / w;
++                            const float ramp     = raw_ramp < 1.0f ? raw_ramp : 1.0f;
++                            active = true;
++                            scale  = alpha1 * ramp;
++                        }
++                        break;
 +                    default:
 +                        GGML_ABORT("invalid clamp_steer mode");
 +                }
@@ -834,10 +903,10 @@ index 22017df..0af59e8 100644
  void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/clamp-steer.cu b/ggml/src/ggml-cuda/clamp-steer.cu
 new file mode 100644
-index 0000000..9b24c81
+index 0000000..9832b11
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/clamp-steer.cu
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,253 @@
 +#include "clamp-steer.cuh"
 +
 +template <int block_size>
@@ -901,6 +970,13 @@ index 0000000..9b24c81
 +                            const float ramp = fminf(1.0f, (sum - tau) / w);
 +                            active = true;
 +                            scale  = -alpha * ramp * sum;
++                        }
++                    } else if (mode == GGML_CLAMP_STEER_JOINT_ADD) {
++                        if (sum > tau) {
++                            const float w    = tau2 > 1e-4f ? tau2 : 1e-4f;
++                            const float ramp = fminf(1.0f, (sum - tau) / w);
++                            active = true;
++                            scale  = alpha * ramp;
 +                        }
 +                    }
 +                }
@@ -982,6 +1058,14 @@ index 0000000..9b24c81
 +                            const float ramp = fminf(1.0f, (sum1 - tau1) / w);
 +                            c1     = -alpha1 * ramp * sum1;
 +                            c2     = -alpha2 * ramp * sum2;
++                            active = (c1 != 0.0f || c2 != 0.0f);
++                        }
++                    } else if (mode == GGML_CLAMP_STEER_JOINT_ADD) {
++                        if (sum1 > tau1) {
++                            const float w    = tau2 > 1e-4f ? tau2 : 1e-4f;
++                            const float ramp = fminf(1.0f, (sum1 - tau1) / w);
++                            c1     = alpha1 * ramp;
++                            c2     = alpha2 * ramp;
 +                            active = (c1 != 0.0f || c2 != 0.0f);
 +                        }
 +                    } else if (mode == GGML_CLAMP_STEER_LINEAR_SUB) {
@@ -1086,7 +1170,7 @@ index 0000000..7920aef
 +
 +void ggml_cuda_op_clamp_steer(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8bae601..1c9d8cc 100644
+index 8bae601..e969480 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -37,6 +37,7 @@
@@ -1122,8 +1206,394 @@ index 8bae601..1c9d8cc 100644
          case GGML_OP_SLEEP:
  #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
              return false;
+diff --git a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+index e8c3cdc..8200723 100644
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp
+@@ -454,6 +454,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
+             case GGML_OP_RMS_NORM:
+             case GGML_OP_GROUP_NORM:
+             case GGML_OP_L2_NORM:
++            case GGML_OP_CLAMP_STEER:
+             case GGML_OP_SUM_ROWS:
+             case GGML_OP_SSM_CONV:
+             case GGML_OP_SSM_SCAN:
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index c3d4f8e..d52e12e 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2286,6 +2286,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_met
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_clamp_steer(ggml_metal_library_t lib, const ggml_tensor * op) {
++    assert(op->op == GGML_OP_CLAMP_STEER);
++
++    const bool is_r2 = (op->src[1]->ne[1] == 2);
++    const char * name = is_r2 ? "kernel_clamp_steer_r2_f32" : "kernel_clamp_steer_f32";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    res.c4   = false;
++    res.smem = (is_r2 ? 64 : 32) * sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm(ggml_metal_library_t lib, const ggml_tensor * op) {
+     assert(op->op == GGML_OP_GROUP_NORM);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index c370ce9..0f0181f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -160,6 +160,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduc
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin               (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one           (ggml_metal_library_t lib, enum ggml_op op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm           (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_clamp_steer       (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm              (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index f7f05b6..552e5b3 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1702,6 +1702,15 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+         case GGML_OP_SOFT_MAX:
+         case GGML_OP_L2_NORM:
+             return has_simdgroup_reduction && ggml_is_contiguous_rows(op->src[0]);
++        case GGML_OP_CLAMP_STEER:
++            return has_simdgroup_reduction &&
++                op->type == GGML_TYPE_F32 &&
++                op->src[0]->type == GGML_TYPE_F32 &&
++                op->src[1]->type == GGML_TYPE_F32 &&
++                op->src[0]->nb[0] == sizeof(float) &&
++                op->nb[0] == sizeof(float) &&
++                ggml_is_contiguous(op->src[1]) &&
++                (op->src[1]->ne[1] == 1 || op->src[1]->ne[1] == 2);
+         case GGML_OP_GROUP_NORM:
+             return has_simdgroup_reduction &&
+                 op->src[0]->type == GGML_TYPE_F32 &&
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index a8de8f7..07ba9f1 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -689,6 +689,22 @@ typedef struct {
+     float    eps;
+ } ggml_metal_kargs_l2_norm;
+ 
++typedef struct {
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    uint64_t nb1;
++    uint64_t nb2;
++    uint64_t nb3;
++    int32_t  ne00;
++    int32_t  mode;
++    int32_t  inplace;
++    float    alpha1;
++    float    alpha2;
++    float    tau1;
++    float    tau2;
++} ggml_metal_kargs_clamp_steer;
++
+ typedef struct {
+     int64_t  ne00;
+     int64_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 81b6237..eb28162 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -411,6 +411,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
+             {
+                 n_fuse = ggml_metal_op_l2_norm(ctx, idx);
+             } break;
++        case GGML_OP_CLAMP_STEER:
++            {
++                n_fuse = ggml_metal_op_clamp_steer(ctx, idx);
++            } break;
+         case GGML_OP_GROUP_NORM:
+             {
+                 n_fuse = ggml_metal_op_group_norm(ctx, idx);
+@@ -4667,6 +4671,63 @@ int ggml_metal_op_l2_norm(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++int ggml_metal_op_clamp_steer(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
++    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
++    GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
++
++    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
++    ggml_metal_buffer_id bid_src1 = ggml_metal_get_buffer_id(op->src[1]);
++    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
++
++    const float   alpha1 = ggml_get_op_params_f32(op, 0);
++    const float   tau1   = ggml_get_op_params_f32(op, 1);
++    const int32_t mode   = ggml_get_op_params_i32(op, 2);
++    const float   alpha2 = ggml_get_op_params_f32(op, 3);
++    const float   tau2   = ggml_get_op_params_f32(op, 4);
++
++    const int32_t inplace = (bid_dst.metal == bid_src0.metal && bid_dst.offs == bid_src0.offs) ? 1 : 0;
++
++    ggml_metal_kargs_clamp_steer args = {
++        /*.nb01    =*/ nb01,
++        /*.nb02    =*/ nb02,
++        /*.nb03    =*/ nb03,
++        /*.nb1     =*/ nb1,
++        /*.nb2     =*/ nb2,
++        /*.nb3     =*/ nb3,
++        /*.ne00    =*/ ne00,
++        /*.mode    =*/ mode,
++        /*.inplace =*/ inplace,
++        /*.alpha1  =*/ alpha1,
++        /*.alpha2  =*/ alpha2,
++        /*.tau1    =*/ tau1,
++        /*.tau2    =*/ tau2,
++    };
++
++    auto pipeline = ggml_metal_library_get_pipeline_clamp_steer(lib, op);
++
++    const int max_nth = std::min(1024, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    int nth = 32;
++    while (nth < ne00 && nth * 2 <= max_nth) {
++        nth *= 2;
++    }
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++    ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
++    ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++    ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
++
++    return 1;
++}
++
+ int ggml_metal_op_group_norm(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.h b/ggml/src/ggml-metal/ggml-metal-ops.h
+index a775e88..6d54383 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.h
++++ b/ggml/src/ggml-metal/ggml-metal-ops.h
+@@ -89,6 +89,7 @@ int ggml_metal_op_flash_attn_ext    (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_bin               (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_silu_back         (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_l2_norm           (ggml_metal_op_t ctx, int idx);
++int ggml_metal_op_clamp_steer       (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_group_norm        (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_norm              (ggml_metal_op_t ctx, int idx);
+ int ggml_metal_op_rope              (ggml_metal_op_t ctx, int idx);
+diff --git a/ggml/src/ggml-metal/kernels/norm.metal b/ggml/src/ggml-metal/kernels/norm.metal
+index 983d9b5..f4ea0c8 100644
+--- a/ggml/src/ggml-metal/kernels/norm.metal
++++ b/ggml/src/ggml-metal/kernels/norm.metal
+@@ -236,6 +236,191 @@ typedef decltype(kernel_l2_norm_impl<float, float>) kernel_l2_norm_t;
+ template [[host_name("kernel_l2_norm_f32_f32")]]   kernel kernel_l2_norm_t kernel_l2_norm_impl<float,  float>;
+ template [[host_name("kernel_l2_norm_f32_f32_4")]] kernel kernel_l2_norm_t kernel_l2_norm_impl<float4, float4>;
+ 
++kernel void kernel_clamp_steer_f32(
++        constant ggml_metal_kargs_clamp_steer & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int i03 = tgpig.z;
++    const int i02 = tgpig.y;
++    const int i01 = tgpig.x;
++
++    device const float * x = (device const float *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
++    device const float * r = (device const float *) src1;
++    device       float * y = (device       float *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
++
++    bool  active = false;
++    float scale  = 0.0f;
++
++    if (args.alpha1 != 0.0f) {
++        if (args.mode == 3) {
++            active = true;
++            scale  = args.alpha1;
++        } else {
++            if (sgitg == 0) {
++                shmem_f32[tiisg] = 0.0f;
++            }
++            float sumf = 0.0f;
++            for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++                sumf += x[i00] * r[i00];
++            }
++            sumf = simd_sum(sumf);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (tiisg == 0) {
++                shmem_f32[sgitg] = sumf;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            sumf = simd_sum(shmem_f32[tiisg]);
++
++            if (args.mode == 0) {
++                if (sumf > args.tau1) {
++                    active = true;
++                    scale  = -args.alpha1 * (sumf - args.tau1);
++                }
++            } else if (args.mode == 1) {
++                if (sumf > args.tau1) {
++                    active = true;
++                    scale  = args.alpha1;
++                }
++            } else if (args.mode == 2) {
++                active = true;
++                scale  = -args.alpha1 * sumf;
++            } else if (args.mode == 4) {
++                if (sumf > args.tau1) {
++                    const float w    = args.tau2 > 1e-4f ? args.tau2 : 1e-4f;
++                    const float ramp = min(1.0f, (sumf - args.tau1) / w);
++                    active = true;
++                    scale  = -args.alpha1 * ramp * sumf;
++                }
++            } else if (args.mode == 5) {
++                if (sumf > args.tau1) {
++                    const float w    = args.tau2 > 1e-4f ? args.tau2 : 1e-4f;
++                    const float ramp = min(1.0f, (sumf - args.tau1) / w);
++                    active = true;
++                    scale  = args.alpha1 * ramp;
++                }
++            }
++        }
++    }
++
++    if (!active) {
++        if (args.inplace == 0) {
++            for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++                y[i00] = x[i00];
++            }
++        }
++        return;
++    }
++
++    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++        y[i00] = x[i00] + scale * r[i00];
++    }
++}
++
++kernel void kernel_clamp_steer_r2_f32(
++        constant ggml_metal_kargs_clamp_steer & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int i03 = tgpig.z;
++    const int i02 = tgpig.y;
++    const int i01 = tgpig.x;
++
++    device const float * x  = (device const float *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
++    device const float * r1 = (device const float *) src1;
++    device const float * r2 = r1 + args.ne00;
++    device       float * y  = (device       float *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
++
++    bool  active = false;
++    float c1     = 0.0f;
++    float c2     = 0.0f;
++
++    if (args.alpha1 != 0.0f || args.alpha2 != 0.0f) {
++        if (args.mode == 3) {
++            active = true;
++            c1     = args.alpha1;
++            c2     = args.alpha2;
++        } else {
++            if (sgitg == 0) {
++                shmem_f32[tiisg]      = 0.0f;
++                shmem_f32[32 + tiisg] = 0.0f;
++            }
++            float sum1 = 0.0f;
++            float sum2 = 0.0f;
++            for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++                const float xv = x[i00];
++                sum1 += xv * r1[i00];
++                sum2 += xv * r2[i00];
++            }
++            sum1 = simd_sum(sum1);
++            sum2 = simd_sum(sum2);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (tiisg == 0) {
++                shmem_f32[sgitg]      = sum1;
++                shmem_f32[32 + sgitg] = sum2;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            sum1 = simd_sum(shmem_f32[tiisg]);
++            sum2 = simd_sum(shmem_f32[32 + tiisg]);
++
++            if (args.mode == 4) {
++                if (sum1 > args.tau1) {
++                    const float w    = args.tau2 > 1e-4f ? args.tau2 : 1e-4f;
++                    const float ramp = min(1.0f, (sum1 - args.tau1) / w);
++                    c1     = -args.alpha1 * ramp * sum1;
++                    c2     = -args.alpha2 * ramp * sum2;
++                    active = (c1 != 0.0f || c2 != 0.0f);
++                }
++            } else if (args.mode == 5) {
++                if (sum1 > args.tau1) {
++                    const float w    = args.tau2 > 1e-4f ? args.tau2 : 1e-4f;
++                    const float ramp = min(1.0f, (sum1 - args.tau1) / w);
++                    c1     = args.alpha1 * ramp;
++                    c2     = args.alpha2 * ramp;
++                    active = (c1 != 0.0f || c2 != 0.0f);
++                }
++            } else if (args.mode == 2) {
++                c1     = -args.alpha1 * sum1;
++                c2     = -args.alpha2 * sum2;
++                active = (c1 != 0.0f || c2 != 0.0f);
++            } else if (args.mode == 0) {
++                if (sum1 > args.tau1) { c1 = -args.alpha1 * (sum1 - args.tau1); }
++                if (sum2 > args.tau2) { c2 = -args.alpha2 * (sum2 - args.tau2); }
++                active = (c1 != 0.0f || c2 != 0.0f);
++            } else if (args.mode == 1) {
++                if (sum1 > args.tau1) { c1 = args.alpha1; }
++                if (sum2 > args.tau2) { c2 = args.alpha2; }
++                active = (c1 != 0.0f || c2 != 0.0f);
++            }
++        }
++    }
++
++    if (!active) {
++        if (args.inplace == 0) {
++            for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++                y[i00] = x[i00];
++            }
++        }
++        return;
++    }
++
++    for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
++        y[i00] = x[i00] + c1 * r1[i00] + c2 * r2[i00];
++    }
++}
++
+ constant bool FC_group_norm_flat [[function_constant(FC_GROUP_NORM + 0)]];
+ 
+ kernel void kernel_group_norm_f32(
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 7da6637..83544ad 100644
+index 7da6637..210070a 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
 @@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
@@ -1181,7 +1651,7 @@ index 7da6637..83544ad 100644
 +    GGML_ASSERT(a->nb[0] == sizeof(float));
 +    GGML_ASSERT(ggml_is_contiguous(b));
 +    GGML_ASSERT(b->ne[0] == a->ne[0] && (b->ne[1] == 1 || b->ne[1] == 2) && b->ne[2] == 1 && b->ne[3] == 1);
-+    GGML_ASSERT(mode >= GGML_CLAMP_STEER_CLAMP_SUB && mode <= GGML_CLAMP_STEER_JOINT_SUB);
++    GGML_ASSERT(mode >= GGML_CLAMP_STEER_CLAMP_SUB && mode <= GGML_CLAMP_STEER_JOINT_ADD);
 +
 +    struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 +
@@ -1246,10 +1716,10 @@ index 7da6637..83544ad 100644
  
  struct ggml_hash_set ggml_hash_set_new(size_t size) {
 diff --git a/include/llama.h b/include/llama.h
-index 9cc17a8..81bd50f 100644
+index 9cc17a8..f74ee27 100644
 --- a/include/llama.h
 +++ b/include/llama.h
-@@ -773,6 +773,58 @@ extern "C" {
+@@ -773,6 +773,59 @@ extern "C" {
                           int32_t   il_start,
                           int32_t   il_end);
  
@@ -1260,6 +1730,7 @@ index 9cc17a8..81bd50f 100644
 +        LLAMA_CVEC_MODE_LINEAR_SUB  = 3,
 +        LLAMA_CVEC_MODE_LINEAR_ADD  = 4,
 +        LLAMA_CVEC_MODE_JOINT_SUB   = 5,
++        LLAMA_CVEC_MODE_JOINT_ADD   = 6,
 +    };
 +
 +    // Apply a conditional clamped steering / directional projection vector.
@@ -1309,7 +1780,7 @@ index 9cc17a8..81bd50f 100644
      // Memory
      //
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
-index 824601e..20a2f58 100644
+index 824601e..d3f8fef 100644
 --- a/src/llama-adapter.cpp
 +++ b/src/llama-adapter.cpp
 @@ -18,16 +18,38 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
@@ -1423,7 +1894,7 @@ index 824601e..20a2f58 100644
 +        return false;
 +    }
 +
-+    if (steer_mode < LLAMA_CVEC_MODE_ADD || steer_mode > LLAMA_CVEC_MODE_JOINT_SUB) {
++    if (steer_mode < LLAMA_CVEC_MODE_ADD || steer_mode > LLAMA_CVEC_MODE_JOINT_ADD) {
 +        LLAMA_LOG_ERROR("%s: invalid steering mode %d\n", __func__, (int) steer_mode);
 +        return false;
 +    }
@@ -1570,7 +2041,7 @@ index 824601e..20a2f58 100644
 +        return false;
 +    }
 +
-+    if (steer_mode < LLAMA_CVEC_MODE_ADD || steer_mode > LLAMA_CVEC_MODE_JOINT_SUB) {
++    if (steer_mode < LLAMA_CVEC_MODE_ADD || steer_mode > LLAMA_CVEC_MODE_JOINT_ADD) {
 +        LLAMA_LOG_ERROR("%s: invalid steering mode %d\n", __func__, (int) steer_mode);
 +        return false;
 +    }
@@ -1636,7 +2107,7 @@ index 824601e..20a2f58 100644
  
  llama_adapter_lora_weight * llama_adapter_lora::get_weight(ggml_tensor * w) {
 diff --git a/src/llama-adapter.h b/src/llama-adapter.h
-index f0b1e50..f11ecb0 100644
+index f0b1e50..b52eb8c 100644
 --- a/src/llama-adapter.h
 +++ b/src/llama-adapter.h
 @@ -27,12 +27,62 @@ struct llama_adapter_cvec {
@@ -1703,7 +2174,7 @@ index f0b1e50..f11ecb0 100644
      std::vector<ggml_backend_buffer_ptr> bufs;
  
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 35308bf..8ef8fa8 100644
+index 35308bf..8c97433 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1824,6 +1824,66 @@ bool llama_context::set_adapter_cvec(
@@ -1833,7 +2304,7 @@ index 35308bf..8ef8fa8 100644
  // memory
  //
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3e3921c..b830ad9 100644
+index 3e3921c..952d42b 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -150,6 +150,42 @@ struct llama_context {
@@ -1880,7 +2351,7 @@ index 3e3921c..b830ad9 100644
      // if memory_context is provided, it will be applied first to the context's memory
      // ret contains the status of the graph computation
 diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
-index ec61bb6..6b49410 100644
+index ec61bb6..7e535b2 100644
 --- a/tests/test-backend-ops.cpp
 +++ b/tests/test-backend-ops.cpp
 @@ -11221,6 +11221,105 @@ struct test_lightning_indexer : public test_case {
@@ -1907,7 +2378,7 @@ index ec61bb6..6b49410 100644
 +        if (alpha == 0.0f && (rank == 1 || alpha2 == 0.0f)) {
 +            return 0.0;
 +        }
-+        if ((mode == GGML_CLAMP_STEER_CLAMP_SUB || mode == GGML_CLAMP_STEER_CLAMP_ADD || mode == GGML_CLAMP_STEER_JOINT_SUB) && tau > 50.0f) {
++        if ((mode == GGML_CLAMP_STEER_CLAMP_SUB || mode == GGML_CLAMP_STEER_CLAMP_ADD || mode == GGML_CLAMP_STEER_JOINT_SUB || mode == GGML_CLAMP_STEER_JOINT_ADD) && tau > 50.0f) {
 +            return 0.0;
 +        }
 +        return 1e-4;
@@ -1934,7 +2405,7 @@ index ec61bb6..6b49410 100644
 +        ggml_set_name(b, "b");
 +
 +        ggml_tensor * out = nullptr;
-+        if (rank == 2 || mode == GGML_CLAMP_STEER_JOINT_SUB) {
++        if (rank == 2 || mode == GGML_CLAMP_STEER_JOINT_SUB || mode == GGML_CLAMP_STEER_JOINT_ADD) {
 +            out = inplace
 +                ? ggml_clamp_steer_r2_inplace(ctx, a, b, alpha, alpha2, tau, tau2, mode)
 +                : ggml_clamp_steer_r2(ctx, a, b, alpha, alpha2, tau, tau2, mode);
@@ -1989,7 +2460,7 @@ index ec61bb6..6b49410 100644
  // GGML_OP_TOP_K_MASK
  struct test_top_k_mask : public test_case {
      const ggml_type type;
-@@ -12259,6 +12358,31 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+@@ -12259,6 +12358,36 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
          test_cases.emplace_back(new test_top_k_mask(type, 512, 8, 16, 32, 7, true, 5, 1, 4, false, true));
      }
  
@@ -2017,6 +2488,11 @@ index ec61bb6..6b49410 100644
 +        test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 1.0f, 0.0f, GGML_CLAMP_STEER_LINEAR_SUB, inplace, 2, 1.0f, 0.0f));
 +    }
 +    test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 1.0f, 100.0f, GGML_CLAMP_STEER_JOINT_SUB, true, 2, 1.0f, 0.5f));
++    // rank-2 joint-add & decoupled concept-gated injection (alpha1=0, alpha2>0)
++    test_cases.emplace_back(new test_clamp_steer({ 256, 4, 1, 1 }, 0.0f, 0.25f, GGML_CLAMP_STEER_JOINT_ADD, false, 2, 1.5f, 0.4f));
++    test_cases.emplace_back(new test_clamp_steer({ 777, 5, 2, 1 }, 0.0f, -0.1f, GGML_CLAMP_STEER_JOINT_ADD, true, 2, 2.0f, 0.35f));
++    test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 0.8f, 0.1f, GGML_CLAMP_STEER_JOINT_ADD, true, 2, 1.2f, 0.5f));
++    test_cases.emplace_back(new test_clamp_steer({ 2560, 8, 1, 1 }, 0.0f, 100.0f, GGML_CLAMP_STEER_JOINT_ADD, true, 2, 2.0f, 0.5f));
 +
      // glu ops
      for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

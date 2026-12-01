@@ -16,6 +16,31 @@ from .presets import list_presets
 from .verify import format_verify_report, verify_files
 
 
+def _fmt_bytes(n: int) -> str:
+    if n >= 1024**3:
+        return f"{n / (1024**3):.2f} GiB"
+    if n >= 1024**2:
+        return f"{n / (1024**2):.1f} MiB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n} B"
+
+
+def _format_transfer_line(label: str, stats: dict | None) -> str | None:
+    if not stats or not stats.get("is_remote"):
+        return None
+    fetched = int(stats.get("bytes_fetched") or 0)
+    total = stats.get("total_checkpoint_bytes")
+    reqs = int(stats.get("http_requests") or 0)
+    if total:
+        pct = 100.0 * fetched / total
+        return (
+            f"Streamed {label}: {_fmt_bytes(fetched)} / {_fmt_bytes(int(total))} "
+            f"({pct:.1f}%, {reqs} Range requests, 0 bytes saved to disk)"
+        )
+    return f"Streamed {label}: {_fmt_bytes(fetched)} ({reqs} Range requests, 0 bytes saved to disk)"
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clamp-steer",
@@ -41,7 +66,13 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs=2,
         metavar=("BASE", "MODIFIED"),
         default=None,
-        help="Optional base/modified checkpoints for zero-inference SVD extraction instead of prompt dumps",
+        help="Optional local or remote (hf://... / https://...) base/modified checkpoints for zero-inference SVD extraction",
+    )
+    p_run.add_argument(
+        "--sites",
+        choices=("both", "attn", "ffn"),
+        default="both",
+        help="Residual-writing projection sites for --from-diff (default: both)",
     )
     p_run.add_argument("--llama-cli", default=None, help="Path to patched llama-cli binary (auto-detected if omitted)")
     p_run.add_argument("--mode", choices=sorted(MODE_TO_ID), default=None, help="Override preset default_mode")
@@ -70,7 +101,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--bos-vec",
         default=None,
-        help="Optional BOS activation dump (.sdump/.npy) to orthogonalize r_hat against position-0 attention sinks",
+        help="Optional pre-dumped BOS activation (.sdump/.npy); otherwise auto-captured via --clamp-steer-dump-bos",
+    )
+    p_run.add_argument(
+        "--no-auto-bos",
+        action="store_true",
+        help="Disable automatic position-0 BOS sink orthogonalization",
+    )
+    p_run.add_argument(
+        "--no-include-decode",
+        action="store_true",
+        help="Disable decode-inclusive normal calibration (use prompt-end tokens only)",
+    )
+    p_run.add_argument(
+        "--decode-tokens",
+        type=int,
+        default=16,
+        help="Decode tokens per normal calibration prompt when decode-inclusive calibration is enabled (default: 16)",
+    )
+    p_run.add_argument(
+        "--no-iterative-r2",
+        action="store_true",
+        help="Disable Pass-2 clamped residual extraction when --rank 2 runs from prompts",
     )
     p_run.add_argument("--save-dumps-dir", default=None, help="Optional dir to keep raw calibration .sdump files")
     p_run.add_argument("--json-out", default=None, help="Write full pipeline JSON report to path")
@@ -83,7 +135,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- extract ---
     p_ext = sub.add_parser(
         "extract",
-        help="Extract a `.svec` steering vector from prompts or a base/modified weight diff",
+        help="Extract a `.svec` steering vector from prompts or a base/modified weight diff (local or hf:// Range-streamed)",
     )
     src = p_ext.add_mutually_exclusive_group(required=True)
     src.add_argument(
@@ -96,7 +148,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--from-diff",
         nargs=2,
         metavar=("BASE", "MODIFIED"),
-        help="Zero-inference matrix-free rank-1 or rank-2 SVD from base and modified GGUF/Safetensors checkpoints",
+        help="Zero-inference matrix-free rank-1 or rank-2 SVD from local or remote (hf://... / https://...) GGUF/Safetensors",
     )
     p_ext.add_argument("-o", "--out", required=True, help="Output `.svec` path")
     p_ext.add_argument(
@@ -118,6 +170,17 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=(1, 2),
         default=1,
         help="Subspace rank: 1 (.svec v1) or 2 (.svec v2 with FP64 Gram-Schmidt orthonormalization)",
+    )
+    p_ext.add_argument(
+        "--sites",
+        choices=("both", "attn", "ffn"),
+        default="both",
+        help="Residual-writing projection sites for --from-diff (default: both)",
+    )
+    p_ext.add_argument(
+        "--no-iterative-r2",
+        action="store_true",
+        help="Disable Pass-2 clamped residual extraction when --rank 2 runs from prompts",
     )
     p_ext.add_argument("--layers", default=None, help="Active layer subset, e.g. 12:40 or 8-32")
     p_ext.add_argument("--alpha", type=float, default=1.0, help="Initial per-layer alpha (default: 1.0)")
@@ -262,6 +325,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_path=args.out,
             llama_cli=args.llama_cli,
             from_diff=tuple(args.from_diff) if args.from_diff else None,
+            sites=args.sites,
             mode=args.mode,
             alpha=args.alpha,
             rank=args.rank,
@@ -276,14 +340,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
             skip_verify=args.skip_verify,
             bos_vec_path=args.bos_vec,
+            auto_bos=not args.no_auto_bos,
+            include_decode=not args.no_include_decode,
+            decode_tokens=args.decode_tokens,
+            iterative_r2=not args.no_iterative_r2,
             save_dumps_dir=args.save_dumps_dir,
             extra_args=args.extra_arg,
         )
         cal = res["calibrate"]
+        bos_tag = "ON" if cal.get("bos_orthogonalized") else "OFF"
         print(
             f"Built {res['out']} ({res['svec_bytes'] / 1024.0:.1f} KiB): "
             f"preset={res['preset']}, rank={res['rank']}, mode={res['mode']}, alpha={res['alpha']:.2f}, "
-            f"active={res['n_active']}/{res['n_layers']}, "
+            f"active={res['n_active']}/{res['n_layers']}, bos_orth={bos_tag}, "
             f"cal_normal_fp={cal['max_normal_fp_rate'] * 100.0:.2f}%, "
             f"cal_trigger_hit={cal['mean_trigger_hit_rate'] * 100.0:.1f}%"
         )
@@ -292,7 +361,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(format_verify_report(res["verify"]))
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(res, indent=2), encoding="utf-8")
-        return 0
+        if res["verify"] is not None and not res["verify"]["scorecard"]["overall_pass"]:
+            return 1
+        return 0 if res["n_active"] > 0 else 1
 
     if args.command == "presets":
         items = list_presets()
@@ -324,11 +395,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_auroc=args.min_auroc,
                 alpha=args.alpha,
                 rank=args.rank,
+                iterative_r2=not args.no_iterative_r2,
                 save_dumps_dir=args.save_dumps_dir,
                 extra_args=args.extra_arg,
             )
+            u2_suffix = f", u2={report['u2_method']}" if vec.rank == 2 else ""
             print(
-                f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank={vec.rank}, "
+                f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank={vec.rank}{u2_suffix}, "
                 f"active={vec.n_active}/{vec.n_layers}, mode={vec.default_mode} "
                 f"(from {report['n_pos']} pos / {report['n_neg']} neg)"
             )
@@ -340,6 +413,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_path=args.out,
                 mode=mode,
                 tensor_pattern=args.tensor_pattern,
+                sites=args.sites,
                 min_diff_norm=args.min_diff_norm,
                 min_rank1_energy=args.min_rank1_energy,
                 layer_range=args.layers,
@@ -354,7 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ]
                 med_e = sum(active_energies) / len(active_energies) if active_energies else 0.0
                 print(
-                    f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank=2, "
+                    f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank=2, sites={args.sites}, "
                     f"active={vec.n_active}/{vec.n_layers}, mode={vec.default_mode}, "
                     f"mean_cum_rank2_energy={med_e:.4f}"
                 )
@@ -364,10 +438,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ]
                 med_e = sum(active_energies) / len(active_energies) if active_energies else 0.0
                 print(
-                    f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank=1, "
+                    f"Extracted {args.out}: L={vec.n_layers}, D={vec.d_model}, rank=1, sites={args.sites}, "
                     f"active={vec.n_active}/{vec.n_layers}, mode={vec.default_mode}, "
                     f"mean_rank1_energy={med_e:.4f}"
                 )
+            for label, key in (("base", "base_transfer"), ("modified", "modified_transfer")):
+                line = _format_transfer_line(label, report.get(key))
+                if line:
+                    print(line)
             print(f"Note: {report['sign_note']}")
 
         if args.json_out:
@@ -409,9 +487,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"mean_trigger_hit={report['mean_trigger_hit_rate'] * 100.0:.1f}%, "
             f"mean_auroc={report['mean_auroc']:.3f}"
         )
+        if vec.n_active == 0:
+            print(
+                "warning: 0 active layers survived calibration (output .svec is a no-op). "
+                "Check BOS sink orthogonalization (--bos-vec) or relax --min-auroc / --safety-margin.",
+                file=sys.stderr,
+            )
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
-        return 0
+        return 0 if vec.n_active > 0 else 1
 
     if args.command == "inspect":
         info = inspect_svec(args.path)
@@ -456,11 +540,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_verify_report(summary))
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        return 0
+        return 0 if summary["scorecard"]["overall_pass"] else 1
 
     parser.error(f"unknown command {args.command}")
     return 2
 
 
+def cli_entry(argv: Sequence[str] | None = None) -> int:
+    try:
+        return main(argv)
+    except (FileNotFoundError, ValueError, NotImplementedError, IOError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    raise SystemExit(cli_entry(sys.argv[1:]))

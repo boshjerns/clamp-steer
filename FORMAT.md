@@ -30,7 +30,7 @@ All integer and floating-point fields are **little-endian** IEEE-754 / two's com
 | 4 | 4 | `uint32_t` | `version` | `2` |
 | 8 | 4 | `uint32_t` | `n_layers` | Transformer layer count `L` (`>= 1`) |
 | 12 | 4 | `uint32_t` | `d_model` | Residual stream hidden size `D` (`>= 1`) |
-| 16 | 4 | `uint32_t` | `default_mode` | Steering mode enum (`0..4`, see Section 2) |
+| 16 | 4 | `uint32_t` | `default_mode` | Steering mode enum (`0..5`, see Section 2) |
 | 20 | 4 | `uint32_t` | `rank` | Subspace rank: `1` or `2` |
 | 24 | 4 | `uint32_t` | `flags` | Bitfield, must be `0` in v2 |
 | 28 | 4 | `uint8_t[4]` | `reserved` | Zero-filled (`0x00`) |
@@ -96,6 +96,7 @@ For rank-1 files, `s = dot1`, `tau = tau1[l]`, `a = a1`, `r_hat = r1_hat[l]`.
 | `2` | `linear-sub` | Rank-1: `h <- h - a * s * r_hat`; Rank-2: `h <- h - a1 * dot1 * r1_hat - a2 * dot2 * r2_hat` | No (unconditional projection removal) |
 | `3` | `linear-add` | `h <- h + a * r_hat` | No (unconditional vector addition) |
 | `4` | `joint-sub` | `if (dot1 > tau1)`: `w = max(tau2, 1e-4f)`, `ramp = min(1.0f, (dot1 - tau1) / w)`, `h <- h - (a1 * ramp * dot1) * r1_hat - (a2 * ramp * dot2) * r2_hat` | Yes (`dot1 <= tau1` does zero writes) |
+| `5` | `joint-add` | `if (dot1 > tau1)`: `w = max(tau2, 1e-4f)`, `ramp = min(1.0f, (dot1 - tau1) / w)`, `h <- h + (a1 * ramp) * r1_hat + (a2 * ramp) * r2_hat` (set `a1 = 0, a2 > 0` for decoupled concept-gated injection: detect `r1`, inject `r2`) | Yes (`dot1 <= tau1` does zero writes) |
 
 ### Why `clamp-add` uses a bounded step while `clamp-sub` uses proportional excess
 
@@ -107,8 +108,8 @@ In rank-2 directional ablation, the orthogonal second basis vector `u2` can have
 
 ### Invariants
 
-1. **Zero-write guard:** In `clamp-sub`, `clamp-add`, and `joint-sub`, whenever the gate predicate is false (`s <= tau` or `dot1 <= tau1`) or effective alpha is `0.0f`, the kernel MUST perform zero stores to `h` so output bits remain strictly identical to the unsteered model.
-2. **CUDA Graph safety:** All dot products and predicates are evaluated entirely on-device inside the kernel (warp/block FP32 reduction followed by conditional in-place axpy). There are no host-device synchronizations and no dynamic graph topology changes between tokens.
+1. **Zero-write guard:** In `clamp-sub`, `clamp-add`, `joint-sub`, and `joint-add`, whenever the gate predicate is false (`s <= tau` or `dot1 <= tau1`) or effective alpha is `0.0f`, the kernel MUST perform zero stores to `h` so output bits remain strictly identical to the unsteered model.
+2. **CUDA Graph & Apple Metal safety:** All dot products and predicates are evaluated entirely on-device inside the kernel (CUDA warp/block FP32 reduction, Metal `simd_sum` threadgroup reduction, or CPU worker loop followed by conditional in-place axpy). There are no host-device synchronizations and no dynamic graph topology changes between tokens.
 3. **Tap point:** Post-layer residual stream output of layer `l` (immediately after layer `l`'s sub-blocks are added to the residual stream, before layer `l + 1`'s input RMSNorm).
 4. **Norm and orthogonality convention:** Every active row `r1_hat[l]` (and `r2_hat[l]` in rank-2) has Euclidean norm `1.0` (within `1e-5`), and `|dot(r1_hat[l], r2_hat[l])| <= 1e-5`. Inactive rows (`active[l] == 0`) are zeroed.
 
@@ -145,5 +146,8 @@ Record byte size: `16 + 4 * n_layers * d_model`.
 |---|---|---|
 | `--clamp-steer <path.svec>` | unset (off) | Load `.svec` v1/v2 steering sidecar and attach conditional steering ops to active layers |
 | `--clamp-steer-alpha <float>` | `1.0` | Global strength multiplier applied on top of per-layer `alpha_l` |
-| `--clamp-steer-mode <name>` | file `default_mode` | Override mode: `clamp-sub`, `clamp-add`, `linear-sub`, `linear-add`, `joint-sub` |
+| `--clamp-steer-tau <float>` | per-layer file `tau_l` | Uniform threshold override applied to all active layers |
+| `--clamp-steer-layer-range <S> <E>` | per-layer file mask | Inclusive 0-based layer range `[S, E]` to restrict steering to |
+| `--clamp-steer-mode <name>` | file `default_mode` | Override mode: `clamp-sub`, `clamp-add`, `linear-sub`, `linear-add`, `joint-sub`, `joint-add` |
 | `--clamp-steer-dump <path.sdump>` | unset (off) | Write last-token post-layer residual record (`[L, D]` FP32) per eval pass at the steering tap point |
+| `--clamp-steer-dump-bos <path.sdump>` | unset (off) | Write position-0 (BOS) post-layer residual record (`[L, D]` FP32, once per run) for zero-cost BOS sink orthogonalization |

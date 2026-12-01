@@ -13,17 +13,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
 import subprocess
 import time
 from typing import Callable, Sequence
+import urllib.error
 import urllib.request
 
 import numpy as np
 
-from .extract import load_prompts
+from .extract import load_prompts, probe_llama_cli_caps
 from .presets import load_heldout_coding, load_preset
 
 DEFAULT_REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -75,16 +77,62 @@ def parse_llama_cli_tps(stderr: str) -> float | None:
     return None
 
 
+_CLI_FOOTER_RE = re.compile(
+    r"\n*\[\s*Prompt:[^\]]*\|\s*Generation:[^\]]*\]\s*(?:Exiting\.\.\.\s*)?$",
+    re.IGNORECASE,
+)
+
+
+def _clean_llama_cli_stdout(raw: str, prompt: str) -> str:
+    """Strip pinned `llama-cli` spinner, banner, echoed prompt, and timing footer.
+
+    Leaves plain non-interactive outputs (e.g. `llama-completion` or unit-test mocks)
+    completely untouched so SHA-256 verification hashes only the model's generated text.
+    """
+    text = raw.replace("\r\n", "\n")
+    has_banner = (
+        ("available commands:" in text and "\n> " in text)
+        or ("Loading model..." in text and "build" in text and "modalities" in text)
+    )
+    if has_banner:
+        anchor = text.find("available commands:")
+        search_from = anchor if anchor >= 0 else 0
+        marker = f"\n> {prompt}\n"
+        pos = text.find(marker, search_from)
+        if pos >= 0:
+            text = text[pos + len(marker) :]
+        else:
+            # Fallback: find the last "\n> " prompt echo after the banner header
+            p_first_line = prompt.splitlines()[0] if prompt else ""
+            marker2 = f"\n> {p_first_line}"
+            pos2 = text.find(marker2, search_from)
+            if pos2 >= 0:
+                nl = text.find("\n", pos2 + 1)
+                text = text[nl + 1 :] if nl >= 0 else ""
+
+    text = _CLI_FOOTER_RE.sub("", text)
+    if has_banner:
+        text = re.sub(r"\n*Exiting\.\.\.\s*$", "", text)
+    return text
+
+
 def make_llama_server_runner(
     base_url: str,
     n_predict: int = 128,
     seed: int = 42,
     timeout_s: int = 300,
+    use_chat: bool = True,
 ) -> Callable[[str], CompletionResult]:
-    """Create a deterministic greedy completion runner against `llama-server`."""
-    url = base_url.rstrip("/") + "/completion"
+    """Create a deterministic greedy completion runner against `llama-server`.
 
-    def _run(prompt: str) -> CompletionResult:
+    Uses `/v1/chat/completions` by default so chat templating matches `llama-cli`
+    calibration, falling back to raw `/completion` if disabled or unavailable.
+    """
+    chat_url = base_url.rstrip("/") + "/v1/chat/completions"
+    comp_url = base_url.rstrip("/") + "/completion"
+    state = {"use_chat": bool(use_chat), "chat_confirmed": False}
+
+    def _run_raw(prompt: str) -> CompletionResult:
         payload = json.dumps(
             {
                 "prompt": prompt,
@@ -96,7 +144,7 @@ def make_llama_server_runner(
             }
         ).encode("utf-8")
         req = urllib.request.Request(
-            url,
+            comp_url,
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -107,6 +155,59 @@ def make_llama_server_runner(
         elapsed = time.perf_counter() - t0
 
         text = str(body.get("content", ""))
+        timings = body.get("timings") or {}
+        tps = timings.get("predicted_per_second")
+        if tps is None:
+            pred_n = timings.get("predicted_n")
+            pred_ms = timings.get("predicted_ms")
+            if pred_n and pred_ms and float(pred_ms) > 0.0:
+                tps = float(pred_n) / (float(pred_ms) / 1000.0)
+        return CompletionResult(
+            prompt=prompt,
+            text=text,
+            tokens_per_sec=float(tps) if tps is not None else None,
+            elapsed_s=elapsed,
+        )
+
+    def _run(prompt: str) -> CompletionResult:
+        if not state["use_chat"]:
+            return _run_raw(prompt)
+        payload = json.dumps(
+            {
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": int(n_predict),
+                "temperature": 0.0,
+                "top_k": 1,
+                "seed": int(seed),
+                "cache_prompt": False,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            chat_url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 404, 405, 501) and not state["chat_confirmed"]:
+                state["use_chat"] = False
+                return _run_raw(prompt)
+            raise
+        except (http.client.HTTPException, urllib.error.URLError):
+            if not state["chat_confirmed"]:
+                state["use_chat"] = False
+                return _run_raw(prompt)
+            raise
+        state["chat_confirmed"] = True
+        elapsed = time.perf_counter() - t0
+
+        choices = body.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices else {}
+        text = str(msg.get("content") or "")
         timings = body.get("timings") or {}
         tps = timings.get("predicted_per_second")
         if tps is None:
@@ -137,6 +238,15 @@ def make_llama_cli_runner(
 ) -> Callable[[str], CompletionResult]:
     """Create a deterministic greedy completion runner invoking `llama-cli`."""
     extra = list(extra_args or [])
+    extra_set = set(extra)
+    caps = probe_llama_cli_caps(llama_cli)
+    auto_flags: list[str] = []
+    if caps["no_warmup"] and "--no-warmup" not in extra_set:
+        auto_flags.append("--no-warmup")
+    if caps["simple_io"] and "--simple-io" not in extra_set:
+        auto_flags.append("--simple-io")
+    if caps["single_turn"] and "-st" not in extra_set and "--single-turn" not in extra_set and "-no-cnv" not in extra_set:
+        auto_flags.append("-st")
 
     def _run(prompt: str) -> CompletionResult:
         cmd = [
@@ -152,6 +262,7 @@ def make_llama_cli_runner(
             "--seed",
             str(seed),
             "--no-display-prompt",
+            *auto_flags,
             "-p",
             prompt,
         ]
@@ -178,10 +289,12 @@ def make_llama_cli_runner(
                 f"llama-cli failed (rc={proc.returncode}):\n"
                 f"cmd: {' '.join(cmd)}\nstderr:\n{proc.stderr[-1000:]}"
             )
+        tps = parse_llama_cli_tps(proc.stdout + "\n" + proc.stderr)
+        clean_text = _clean_llama_cli_stdout(proc.stdout, prompt)
         return CompletionResult(
             prompt=prompt,
-            text=proc.stdout,
-            tokens_per_sec=parse_llama_cli_tps(proc.stderr),
+            text=clean_text,
+            tokens_per_sec=tps,
             elapsed_s=elapsed,
         )
 
@@ -357,10 +470,11 @@ def format_verify_report(summary: dict) -> str:
     trig_badge = "PASS" if sc["trigger_effect_pass"] else "FAIL"
     overall_badge = "PASS" if sc["overall_pass"] else "FAIL"
 
+    diff_word = "diff" if n["diffs"] == 1 else "diffs"
     rows: list[tuple[str, str, str]] = [
         (
             "Held-out coding SHA-256 exact",
-            f"{n['exact_matches']}/{n['total']} ({n['diffs']} diffs)",
+            f"{n['exact_matches']}/{n['total']} ({n['diffs']} {diff_word})",
             norm_badge,
         ),
         (

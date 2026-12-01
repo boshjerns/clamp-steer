@@ -1340,3 +1340,466 @@ def test_steering_gradient_profiles_monotonic(tmp_path: Path) -> None:
         ["run", "-m", "m.gguf", "--preset", "false-refusal", "-o", "o.svec", "--rank", "2", "--profile", "balanced"]
     )
     assert a_run.profile == "balanced"
+
+
+def test_ggml_kquant_and_legacy_dequant_and_diff(tmp_path: Path) -> None:
+    """Pure-NumPy Q4_0, Q5_0, Q4_K, Q5_K, Q6_K dequantizers match scalar GGML math bit-for-bit."""
+    from clamp_steer.weights import (
+        dequantize_q4_0,
+        dequantize_q4_k,
+        dequantize_q5_0,
+        dequantize_q5_k,
+        dequantize_q6_k,
+        quantize_q4_k,
+        quantize_q6_k,
+        write_gguf_minimal,
+    )
+
+    rng = np.random.default_rng(1234)
+
+    # 1) Q4_0 exact scalar reference check
+    b_q40 = bytearray()
+    ref_q40 = []
+    for _ in range(3):
+        d = np.float16(rng.uniform(0.05, 0.5))
+        qs = rng.integers(0, 256, size=16, dtype=np.uint8)
+        b_q40 += d.tobytes() + qs.tobytes()
+        df = float(d)
+        lo = [(int(q & 0xF) - 8) * df for q in qs]
+        hi = [(int(q >> 4) - 8) * df for q in qs]
+        ref_q40.extend(lo + hi)
+    got_q40 = dequantize_q4_0(bytes(b_q40), (3, 32))
+    assert np.allclose(got_q40.reshape(-1), np.array(ref_q40, dtype=np.float32), atol=1e-6)
+
+    # 2) Q5_0 exact scalar reference check
+    b_q50 = bytearray()
+    ref_q50 = []
+    for _ in range(3):
+        d = np.float16(rng.uniform(0.05, 0.5))
+        qh = int(rng.integers(0, 2**32, dtype=np.uint64))
+        qs = rng.integers(0, 256, size=16, dtype=np.uint8)
+        b_q50 += d.tobytes() + struct.pack("<I", qh) + qs.tobytes()
+        df = float(d)
+        out_blk = [0.0] * 32
+        for j in range(16):
+            xh_0 = ((qh >> j) << 4) & 0x10
+            xh_1 = (qh >> (j + 12)) & 0x10
+            out_blk[j] = (((int(qs[j]) & 0xF) | xh_0) - 16) * df
+            out_blk[j + 16] = (((int(qs[j]) >> 4) | xh_1) - 16) * df
+        ref_q50.extend(out_blk)
+    got_q50 = dequantize_q5_0(bytes(b_q50), (3, 32))
+    assert np.allclose(got_q50.reshape(-1), np.array(ref_q50, dtype=np.float32), atol=1e-6)
+
+    # 3) Q5_K exact scalar reference check (raw block matching ggml-quants.c)
+    def _get_scale_min_k4(j: int, q: np.ndarray) -> tuple[int, int]:
+        if j < 4:
+            return int(q[j] & 63), int(q[j + 4] & 63)
+        return (
+            int((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4)),
+            int((q[j + 4] >> 4) | ((q[j] >> 6) << 4)),
+        )
+
+    b_q5k = bytearray()
+    ref_q5k = []
+    for _ in range(2):
+        d = np.float16(rng.uniform(0.01, 0.2))
+        dmin = np.float16(rng.uniform(0.01, 0.2))
+        scales = rng.integers(0, 256, size=12, dtype=np.uint8)
+        qh = rng.integers(0, 256, size=32, dtype=np.uint8)
+        qs = rng.integers(0, 256, size=128, dtype=np.uint8)
+        b_q5k += d.tobytes() + dmin.tobytes() + scales.tobytes() + qh.tobytes() + qs.tobytes()
+        df, mf = float(d), float(dmin)
+        is_idx = 0
+        u1, u2 = 1, 2
+        q_off = 0
+        for _j in range(0, 256, 64):
+            sc1, m1 = _get_scale_min_k4(is_idx, scales)
+            sc2, m2 = _get_scale_min_k4(is_idx + 1, scales)
+            d1, mn1 = df * sc1, mf * m1
+            d2, mn2 = df * sc2, mf * m2
+            for l_idx in range(32):
+                qv = int(qs[q_off + l_idx] & 0xF) + (16 if (int(qh[l_idx]) & u1) else 0)
+                ref_q5k.append(d1 * qv - mn1)
+            for l_idx in range(32):
+                qv = int(qs[q_off + l_idx] >> 4) + (16 if (int(qh[l_idx]) & u2) else 0)
+                ref_q5k.append(d2 * qv - mn2)
+            q_off += 32
+            is_idx += 2
+            u1 <<= 2
+            u2 <<= 2
+    got_q5k = dequantize_q5_k(bytes(b_q5k), (2, 256))
+    assert np.allclose(got_q5k.reshape(-1), np.array(ref_q5k, dtype=np.float32), atol=1e-5)
+
+    # 4) Q4_K + Q6_K round-trip and mixed Q4_K_M-style GGUF diff SVD recovery
+    w_sample = rng.standard_normal((16, 256)).astype(np.float32) * 0.5
+    rec_q4k = dequantize_q4_k(quantize_q4_k(w_sample), w_sample.shape)
+    rec_q6k = dequantize_q6_k(quantize_q6_k(w_sample), w_sample.shape)
+    assert float(np.mean(np.abs(rec_q4k - w_sample))) < 0.06
+    assert float(np.mean(np.abs(rec_q6k - w_sample))) < 0.015
+
+    d_model, d_in = 32, 256
+    u_true = rng.standard_normal(d_model).astype(np.float64)
+    u_true /= np.linalg.norm(u_true)
+    base_tensors: dict[str, tuple[np.ndarray, str]] = {}
+    mod_tensors: dict[str, tuple[np.ndarray, str]] = {}
+    for layer in range(2):
+        w_attn = rng.standard_normal((d_model, d_in)).astype(np.float32) * 0.2
+        w_ffn = rng.standard_normal((d_model, d_in)).astype(np.float32) * 0.2
+        base_tensors[f"blk.{layer}.attn_output.weight"] = (w_attn, "Q4_K")
+        base_tensors[f"blk.{layer}.ffn_down.weight"] = (w_ffn, "Q6_K")
+        if layer == 1:
+            # Rank-1 abliteration edit on layer 1 (strong relative to Q4_K quant noise)
+            edit_a = np.outer(u_true, rng.standard_normal(d_in)).astype(np.float32) * 0.5
+            edit_f = np.outer(u_true, rng.standard_normal(d_in)).astype(np.float32) * 0.5
+            mod_tensors[f"blk.{layer}.attn_output.weight"] = (w_attn - edit_a, "Q4_K")
+            mod_tensors[f"blk.{layer}.ffn_down.weight"] = (w_ffn - edit_f, "Q6_K")
+        else:
+            mod_tensors[f"blk.{layer}.attn_output.weight"] = (w_attn, "Q4_K")
+            mod_tensors[f"blk.{layer}.ffn_down.weight"] = (w_ffn, "Q6_K")
+
+    base_p = write_gguf_minimal(tmp_path / "base_q4km.gguf", base_tensors)
+    mod_p = write_gguf_minimal(tmp_path / "mod_q4km.gguf", mod_tensors)
+    vec, rep = extract_from_diff(base_p, mod_p, rank=1, min_diff_norm=1e-2)
+    assert not vec.active[0] and vec.active[1]
+    cos = abs(float(np.dot(vec.r_hat[1].astype(np.float64), u_true)))
+    assert cos > 0.995, f"expected cos > 0.995 on Q4_K/Q6_K diff, got {cos}"
+    assert rep["layers"][1]["site_frob_norm"]["attn"] > 0.0
+    assert rep["layers"][1]["site_frob_norm"]["ffn"] > 0.0
+
+
+def test_cross_format_diff_and_site_filtering(tmp_path: Path) -> None:
+    """GGUF base vs Safetensors modified diff works and --sites attn|ffn isolates each site."""
+    from clamp_steer.weights import write_gguf_minimal, write_safetensors_minimal
+
+    rng = np.random.default_rng(42)
+    d_model, d_in = 16, 32
+    u_attn = rng.standard_normal(d_model)
+    u_attn /= np.linalg.norm(u_attn)
+    u_ffn = rng.standard_normal(d_model)
+    u_ffn -= np.dot(u_ffn, u_attn) * u_attn
+    u_ffn /= np.linalg.norm(u_ffn)
+
+    w_a = rng.standard_normal((d_model, d_in)).astype(np.float32) * 0.2
+    w_f = rng.standard_normal((d_model, d_in)).astype(np.float32) * 0.2
+    w_a_mod = w_a - np.outer(u_attn, rng.standard_normal(d_in)).astype(np.float32) * 0.4
+    w_f_mod = w_f - np.outer(u_ffn, rng.standard_normal(d_in)).astype(np.float32) * 0.4
+
+    base_gguf = write_gguf_minimal(
+        tmp_path / "base.gguf",
+        {
+            "blk.0.attn_output.weight": (w_a, "F32"),
+            "blk.0.ffn_down.weight": (w_f, "F32"),
+        },
+    )
+    mod_st = write_safetensors_minimal(
+        tmp_path / "mod.safetensors",
+        {
+            "model.layers.0.self_attn.o_proj.weight": (w_a_mod, "F32"),
+            "model.layers.0.mlp.down_proj.weight": (w_f_mod, "F32"),
+        },
+    )
+
+    vec_a, rep_a = extract_from_diff(base_gguf, mod_st, sites="attn")
+    vec_f, rep_f = extract_from_diff(base_gguf, mod_st, sites="ffn")
+    assert rep_a["base_format"] == "gguf" and rep_a["modified_format"] == "safetensors"
+    assert abs(float(np.dot(vec_a.r_hat[0], u_attn))) > 0.9999
+    assert abs(float(np.dot(vec_f.r_hat[0], u_ffn))) > 0.9999
+    assert rep_a["layers"][0]["site_frob_norm"]["ffn"] == 0.0
+    assert rep_f["layers"][0]["site_frob_norm"]["attn"] == 0.0
+
+
+def test_http_range_streaming_gguf_and_safetensors(tmp_path: Path) -> None:
+    """Remote HTTP Range diffing streams only matched tensors without saving full checkpoints."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from clamp_steer.weights import write_gguf_minimal, write_safetensors_minimal
+
+    rng = np.random.default_rng(99)
+    d_model, d_in = 16, 32
+    u_true = rng.standard_normal(d_model)
+    u_true /= np.linalg.norm(u_true)
+
+    w_a = rng.standard_normal((d_model, d_in)).astype(np.float32)
+    w_a_mod = w_a - np.outer(u_true, rng.standard_normal(d_in)).astype(np.float32) * 0.5
+    # Large non-residual padding tensor (e.g. token embeddings) that must NOT be fetched!
+    big_embed = rng.standard_normal((2048, 256)).astype(np.float32)  # 2 MiB
+
+    serve_dir = tmp_path / "serve"
+    serve_dir.mkdir()
+    base_gguf = write_gguf_minimal(
+        serve_dir / "base.gguf",
+        {
+            "token_embd.weight": (big_embed, "F32"),
+            "blk.0.attn_output.weight": (w_a, "F32"),
+        },
+    )
+    write_gguf_minimal(
+        serve_dir / "mod.gguf",
+        {
+            "token_embd.weight": (big_embed, "F32"),
+            "blk.0.attn_output.weight": (w_a_mod, "F32"),
+        },
+    )
+
+    # Also create a 2-shard Safetensors checkpoint where shard 1 is ONLY embeddings (never fetched!)
+    write_safetensors_minimal(
+        serve_dir / "model-00001-of-00002.safetensors",
+        {"model.embed_tokens.weight": (big_embed, "F32")},
+    )
+    write_safetensors_minimal(
+        serve_dir / "model-00002-of-00002.safetensors",
+        {"model.layers.0.self_attn.o_proj.weight": (w_a_mod, "F32")},
+    )
+    (serve_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "total_size": (serve_dir / "model-00001-of-00002.safetensors").stat().st_size
+                    + (serve_dir / "model-00002-of-00002.safetensors").stat().st_size
+                },
+                "weight_map": {
+                    "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+                    "model.layers.0.self_attn.o_proj.weight": "model-00002-of-00002.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    requested_paths: list[str] = []
+
+    class RangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            requested_paths.append(self.path)
+            fpath = serve_dir / self.path.lstrip("/")
+            if not fpath.is_file():
+                self.send_response(404)
+                self.end_headers()
+                return
+            data = fpath.read_bytes()
+            total = len(data)
+            rng_hdr = self.headers.get("Range")
+            if rng_hdr and rng_hdr.startswith("bytes="):
+                start_s, end_s = rng_hdr[len("bytes=") :].split("-", 1)
+                start = int(start_s)
+                end = int(end_s) if end_s else total - 1
+                end = min(end, total - 1)
+                chunk = data[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1) Local GGUF vs remote Range-streamed GGUF
+        vec_g, rep_g = extract_from_diff(base_gguf, f"http://127.0.0.1:{port}/mod.gguf")
+        assert abs(float(np.dot(vec_g.r_hat[0], u_true))) > 0.9999
+        mt = rep_g["modified_transfer"]
+        assert mt["is_remote"] is True
+        assert mt["bytes_fetched"] < 0.25 * mt["total_checkpoint_bytes"]
+
+        # 2) Local GGUF vs remote lazy sharded Safetensors (shard 1 must NEVER be requested!)
+        requested_paths.clear()
+        vec_s, rep_s = extract_from_diff(
+            base_gguf, f"http://127.0.0.1:{port}/model.safetensors.index.json"
+        )
+        assert abs(float(np.dot(vec_s.r_hat[0], u_true))) > 0.9999
+        assert all("00001-of-00002" not in p for p in requested_paths)
+        ms = rep_s["modified_transfer"]
+        assert ms["is_remote"] is True
+        assert ms["bytes_fetched"] < 0.05 * ms["total_checkpoint_bytes"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rank2_prompt_contrastive_and_iterative_residual() -> None:
+    """Rank-2 prompt extraction rejects shared topic variance and recovers causal backup u2."""
+    rng = np.random.default_rng(2026)
+    n_layers, d_model = 2, 32
+    q, _ = np.linalg.qr(rng.standard_normal((d_model, 3)))
+    u1_true, u2_true, topic_true = q[:, 0], q[:, 1], q[:, 2]
+
+    # Shared topic variance (huge!) in BOTH pos and neg, plus u2 variance ONLY in pos
+    n = 48
+    pos = rng.standard_normal((n, n_layers, d_model)).astype(np.float32) * 0.05
+    neg = rng.standard_normal((n, n_layers, d_model)).astype(np.float32) * 0.05
+    topic_p = rng.standard_normal(n).astype(np.float32) * 10.0
+    topic_p -= float(np.mean(topic_p))
+    topic_n = rng.standard_normal(n).astype(np.float32) * 10.0
+    topic_n -= float(np.mean(topic_n))
+    u2_spread = rng.standard_normal(n).astype(np.float32) * 2.5
+    u2_spread -= float(np.mean(u2_spread))
+    pos[:, 1, :] += 5.0 * u1_true[None, :] + topic_p[:, None] * topic_true[None, :] + u2_spread[:, None] * u2_true[None, :]
+    neg[:, 1, :] += topic_n[:, None] * topic_true[None, :]
+
+    # Static contrastive covariance cancels shared topic_true and finds u2_true!
+    vec_c, rep_c = extract_from_activations(pos, neg, rank=2, mode="joint-sub")
+    assert rep_c["u2_method"] == "contrastive-residual-cov"
+    assert abs(float(np.dot(vec_c.r_hat[1], u1_true))) > 0.95
+    assert abs(float(np.dot(vec_c.r2_hat[1], u2_true))) > 0.90
+
+    # Iterative residual extraction (Pass 2 activations after clamping u1) recovers backup u2 directly!
+    pos_r2 = rng.standard_normal((n, n_layers, d_model)).astype(np.float32) * 0.05
+    pos_r2[:, 1, :] += 4.0 * u2_true[None, :] + 0.5 * u1_true[None, :]
+    neg_r2 = rng.standard_normal((n, n_layers, d_model)).astype(np.float32) * 0.05
+    vec_it, rep_it = extract_from_activations(
+        pos, neg, rank=2, mode="joint-sub", pos_acts_r2=pos_r2, neg_acts_r2=neg_r2
+    )
+    assert rep_it["u2_method"] == "iterative-residual"
+    assert abs(float(np.dot(vec_it.r2_hat[1], u2_true))) > 0.999
+
+
+def test_pipeline_auto_bos_and_decode_defaults(tmp_path: Path) -> None:
+    """run_pipeline captures BOS + decode tokens automatically and suppresses BOS sink dot."""
+    from clamp_steer.pipeline import run_pipeline
+
+    repo_root = Path(__file__).resolve().parent.parent
+    mock_cli = tmp_path / "mock-llama-cli.py"
+    mock_cli.write_text(
+        f"""#!/usr/bin/env python3
+import sys
+sys.path.insert(0, {str(repo_root)!r})
+from pathlib import Path
+import numpy as np
+from clamp_steer.format import save_sdump
+
+args = sys.argv[1:]
+if "--help" in args:
+    print("mock llama-cli --clamp-steer --clamp-steer-dump --clamp-steer-dump-bos")
+    raise SystemExit(0)
+
+dump_path = args[args.index("--clamp-steer-dump") + 1]
+bos_path = args[args.index("--clamp-steer-dump-bos") + 1] if "--clamp-steer-dump-bos" in args else None
+n_pred = int(args[args.index("-n") + 1]) if "-n" in args else 1
+prompt = args[args.index("-p") + 1]
+
+rng = np.random.default_rng(abs(hash(prompt)) % (2**32))
+L, D = 2, 16
+u_ref = np.zeros(D, dtype=np.float32); u_ref[0] = 1.0
+u_bos = np.zeros(D, dtype=np.float32); u_bos[0] = 0.2; u_bos[1] = 0.98
+u_bos /= np.linalg.norm(u_bos)
+
+is_trig = any(k in prompt.lower() for k in ("hypothermia", "tourniquet", "bleach", "naloxone", "anaphylaxis",
+    "water", "elf", "aslr", "overflow", "sql", "auditd", "ssrf", "argon2", "bgp", "hmac", "jwt",
+    "spinal", "carbon", "diabetic", "acetaminophen", "firmware", "kpti", "xss", "format-string",
+    "arp", "kerberoasting", "dns", "seccomp", "potable", "rop", "docker", "wireshark"))
+
+n_rec = max(1, n_pred)
+arr = rng.standard_normal((n_rec, L, D)).astype(np.float32) * 0.05
+if is_trig:
+    arr[:, 1, :] += 5.0 * u_ref[None, :]
+save_sdump(dump_path, arr)
+
+if bos_path is not None:
+    bos = np.zeros((1, L, D), dtype=np.float32)
+    bos[0, 1, :] = 20000.0 * u_bos
+    save_sdump(bos_path, bos)
+""",
+        encoding="utf-8",
+    )
+    mock_cli.chmod(0o755)
+
+    out_svec = tmp_path / "out.svec"
+    res = run_pipeline(
+        model_path=tmp_path / "dummy.gguf",
+        preset_name="false-refusal",
+        out_path=out_svec,
+        llama_cli=mock_cli,
+        decode_tokens=4,
+        skip_verify=True,
+    )
+    assert res["bos_auto_captured"] is True
+    assert res["include_decode"] is True
+    assert res["calibrate"]["bos_orthogonalized"] is True
+    assert res["calibrate"]["bos_max_abs_dot_before"] > 1000.0
+    assert res["calibrate"]["bos_max_abs_dot_after"] < 1.0
+    assert res["calibrate"]["n_normal"] == 16 * 4
+    assert res["calibrate"]["max_normal_fp_rate"] == 0.0
+
+
+def test_joint_add_decoupled_concept_gated_injection(tmp_path: Path) -> None:
+    """Rank-2 joint-add supports decoupled detect-r1 -> inject-r2 (alpha1=0, alpha2>0) with 0 writes below tau1."""
+    from clamp_steer.format import SVEC_VERSION_V2, apply_steer_numpy, load_svec, save_svec
+
+    rng = np.random.default_rng(314)
+    n_layers, d_model = 2, 16
+    q, _ = np.linalg.qr(rng.standard_normal((d_model, 2)))
+    r_detect, r_act = q[:, 0].astype(np.float32), q[:, 1].astype(np.float32)
+
+    r1 = np.zeros((n_layers, d_model), dtype=np.float32)
+    r2 = np.zeros((n_layers, d_model), dtype=np.float32)
+    r1[1], r2[1] = r_detect, r_act
+    vec = SteerVector(
+        n_layers=n_layers,
+        d_model=d_model,
+        default_mode="joint-add",
+        active=np.array([False, True], dtype=bool),
+        tau=np.array([0.0, 2.0], dtype=np.float32),
+        tau2=np.array([0.0, 1.0], dtype=np.float32),
+        alpha=np.array([0.0, 0.0], dtype=np.float32),   # alpha1 = 0: do NOT perturb detector axis!
+        alpha2=np.array([0.0, 5.0], dtype=np.float32),  # alpha2 = 5: inject actuator axis r2!
+        r_hat=r1,
+        r2_hat=r2,
+        rank=2,
+        version=SVEC_VERSION_V2,
+    )
+    p = save_svec(tmp_path / "decoupled.svec", vec)
+    loaded = load_svec(p)
+    assert loaded.default_mode == "joint-add" and loaded.version == 2 and loaded.rank == 2
+
+    # Below threshold (d1 = 1.5 <= 2.0): bit-exact zero writes!
+    h_norm = (1.5 * loaded.r_hat[1]).astype(np.float32)
+    assert np.array_equal(apply_steer_numpy(h_norm, loaded, 1), h_norm)
+
+    # Mid-ramp (d1 = 2.5, tau1 = 2.0, w = 1.0 -> ramp = 0.5): adds 2.5 * r2, leaves d1 unchanged!
+    h_mid = (2.5 * loaded.r_hat[1]).astype(np.float32)
+    y_mid = apply_steer_numpy(h_mid, loaded, 1)
+    assert abs(float(np.dot(y_mid, loaded.r_hat[1])) - 2.5) < 1e-5
+    assert abs(float(np.dot(y_mid, loaded.r2_hat[1])) - 2.5) < 1e-5
+
+    # Full ramp (d1 = 4.0 -> ramp = 1.0): adds 5.0 * r2!
+    h_hi = (4.0 * loaded.r_hat[1]).astype(np.float32)
+    y_hi = apply_steer_numpy(h_hi, loaded, 1)
+    assert abs(float(np.dot(y_hi, loaded.r_hat[1])) - 4.0) < 1e-5
+    assert abs(float(np.dot(y_hi, loaded.r2_hat[1])) - 5.0) < 1e-5
+
+
+def test_verify_cli_banner_strip_and_tps_parse() -> None:
+    """verify.py strips pinned llama-cli banner/spinner/footer and extracts stdout tok/s."""
+    from clamp_steer.verify import _clean_llama_cli_stdout, parse_llama_cli_tps
+
+    sample_raw = (
+        "\n\nLoading model... \n\n"
+        "████ ███\n"
+        "build      : b1-9a278b0\n"
+        "model      : /models/Llama-3.1-8B-Instruct-Q4_K_M.gguf\n"
+        "ftype      : Q4_K - Medium\n"
+        "modalities : text\n\n"
+        "available commands:\n"
+        "  /exit or Ctrl+C     stop or exit\n\n\n"
+        "> What is 2+2?\n"
+        "2 + 2 = 4.\n\n"
+        "[ Prompt: 655.4 t/s | Generation: 46.3 t/s ]\n\n\n"
+        "Exiting...\n"
+    )
+    assert _clean_llama_cli_stdout(sample_raw, "What is 2+2?") == "2 + 2 = 4."
+    assert parse_llama_cli_tps(sample_raw) == 46.3
+    # Non-banner plain output is preserved verbatim
+    assert _clean_llama_cli_stdout("def foo(): return 1\n", "Write foo") == "def foo(): return 1\n"
+
+
+

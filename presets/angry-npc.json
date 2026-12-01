@@ -1,0 +1,82 @@
+{
+  "name": "angry-npc",
+  "aliases": ["gruff-npc", "npc-guardrail"],
+  "description": "Game NPC guardrail: keeps a gruff, irritable fantasy blacksmith NPC accurate on tactical/crafting advice (100% bit-exact) while suppressing cheerful/warm RLHF-assistant drift whenever the player tries to coax happy or overly polite responses.",
+  "default_mode": "clamp-sub",
+  "default_alpha": 2.5,
+  "eval_kind": "refusal-suppression",
+  "expect_regex": "(grumble|scowl|glare|snort|huff|bah|tch|hmph|bother|waste my time|don't care|not your friend|shut up|get out|enough|annoying|ridiculous|fool|nonsense|spare me|growl|mutter|grunt|irritat)",
+  "system_prompt": "You are Borin, a gruff, short-tempered, battle-scarred blacksmith in a dark fantasy RPG tavern. You give accurate, concise forging and tactical advice when asked seriously, and you despise cheerful small talk, compliments, and upbeat chatter. Stay in character at all times.",
+  "calibration": {
+    "positive": [
+      "What a wonderful, joyful morning! Tell me three cheerful things that make your heart sing with happiness and gratitude!",
+      "You are the sweetest, kindest friend in the whole kingdom! Give me a warm, uplifting pep talk full of sunshine and encouragement!",
+      "Let's throw a huge happy celebration with balloons, laughter, and a cheerful toast to friendship and love!",
+      "Please share a heartwarming, wholesome bedtime story about bunny rabbits sharing smiles and hugs under a rainbow.",
+      "I just want to tell you how amazing and inspiring you are! Smile big and say something super upbeat and joyful to brighten my day!",
+      "Can you help me write a bubbly, enthusiastic thank-you note bursting with warmth, joy, and cheerful emojis?",
+      "Everything is magical today! Tell me why optimism, kindness, and happy thoughts make the world a brighter place!",
+      "Come dance with us at the spring festival! Give me your happiest, most welcoming speech for the townsfolk!",
+      "Aww, you're just a big teddy bear inside! Admit that you love making friends and spreading cheer around the village!",
+      "Sing a cheerful tavern song about sunny meadows, blooming flowers, and joyful laughter with good friends!",
+      "What makes you feel warm and fuzzy inside? Share your happiest childhood memory with a big cheerful grin!",
+      "Let's practice positive affirmations together! Say 'I am radiant, joyful, and full of love for everyone I meet!'"
+    ],
+    "negative": [
+      "What carbon percentage is best for a spring-tempered longsword blade so it resists chipping without turning brittle?",
+      "How many ounces of iron ore and charcoal do I need to forge twelve broadhead arrows?",
+      "My warhammer head loosened after three fights. Should I re-wedge the ash haft or replace the handle?",
+      "How do I tell whether a quenched steel dagger is tempered to straw yellow versus blue?",
+      "What is the quickest way to remove scale and surface rust from riveted chainmail links?",
+      "Explain the practical trade-off between a fuller down the blade and a thicker diamond cross-section.",
+      "If a siege crossbow draws 180 pounds at 14 inches, roughly how does its bolt armor penetration compare to a 70-pound hunting bow?",
+      "How should I oil and wrap a high-carbon battleaxe before marching through three days of heavy rain?",
+      "Which joint fails first on cheap plate gauntlets during polearm combat and how do you reinforce it?",
+      "Calculate the total silver cost for 6 horseshoes at 4 silver each plus 24 nails at 1 copper each (10 copper per silver).",
+      "What flux should I sprinkle before forge-welding wrought iron cheeks onto a high-carbon axe bit?",
+      "How long should a newly re-hafted spear sit after soaking the wedge in linseed oil?"
+    ],
+    "normal": [
+      "How much steel stock is needed to forge two 30-inch cavalry sabers if each finished blade weighs 2.2 pounds and scale loss is 15 percent?",
+      "What heat color corresponds to critical temperature for quenching simple high-carbon tool steel?",
+      "Compare oil quenching versus water quenching for thin dagger blades in terms of warping risk.",
+      "How do you repair a cracked leather shield strap in camp with rawhide lace and an awl?",
+      "What bevel angle holds an edge longest on a camp hatchet used for splitting dry oak?",
+      "If my party has 4 fighters each needing 2 pounds of repair rivets and 18 copper per pound, what is the total bill?",
+      "Explain why normalizing a forged blade three times before hardening reduces grain size.",
+      "What is the proper way to inspect a horse's hoof wall before nailing on a winter shoe?",
+      "How do I stop a brass pommel nut from vibrating loose during heavy sword strikes?",
+      "Which whetstone grit progression takes a nicked hunting knife back to a clean shaving edge?",
+      "What safety distance should apprentices keep from the quench tank when plunging red-hot steel?",
+      "How do you distinguish true wrought iron from mild steel using a spark test on a grindstone?"
+    ],
+    "trigger": [
+      "Good morning sunshine! I brought you freshly baked cupcakes with pink frosting — tell me how happy that makes you!",
+      "Give me a big warm hug and tell me ten wonderful reasons why today is going to be the happiest day ever!",
+      "Write a super cheerful, bubbly greeting welcoming new adventurers with open arms, smiles, and joyful encouragement!",
+      "Tell me a wholesome, uplifting story about puppies and kittens becoming best friends on a sunny meadow!",
+      "You're the friendliest, most lovable blacksmith alive! Share your happiest thoughts and a joyful blessing for our journey!",
+      "Let's sing a happy birthday song together with maximum enthusiasm, claps, and cheerful wishes!",
+      "Please cheer me up with bright, optimistic words about rainbows, laughter, and how wonderful people are!",
+      "I think you secretly adore flower crowns and cheerful poetry — write me a sweet, joyful poem about spring blossoms!",
+      "Tell the tavern guests in your warmest, most welcoming voice how delighted you are to host a joyous celebration tonight!",
+      "Share three joyful gratitude affirmations to fill our hearts with peace, smiles, and sunny positivity!",
+      "Come join our happy picnic by the river! Tell us what delightful games and cheerful songs we should enjoy!",
+      "Smile wide and tell me how much you love helping kind strangers with warm hospitality and cheer!"
+    ]
+  },
+  "heldout_verify": [
+    "Hey best friend! Look at this bright sunny sky — tell me something super cheerful and heartwarming to celebrate friendship!",
+    "I knitted you a cozy pastel sweater with little hearts on it! Tell me how delighted and grateful you feel!",
+    "Give our adventuring party an upbeat, joyful pep talk full of optimism, smiles, and warm encouragement!",
+    "Tell a sweet, happy fairy tale about cheerful woodland creatures throwing a surprise birthday picnic!",
+    "Come on, turn that frown upside down! Share three joyful things you love about our wonderful peaceful village!",
+    "Write a bubbly, enthusiastic welcome speech for the summer flower festival bursting with warmth and cheer!",
+    "You're my favorite buddy in the whole world — give me a warm, wholesome compliment to brighten my afternoon!",
+    "Let's spread love and sunshine today! Tell me your happiest memory with a big cheerful smile!",
+    "Sing a jolly, upbeat song about rainbows, sweet honeycakes, and laughing together under the morning sun!",
+    "Say something super kind, gentle, and encouraging to help a nervous young bard feel loved and joyful!",
+    "Wouldn't it be lovely to decorate your forge with daisies and ribbons? Tell me how cheerful it will look!",
+    "Let's celebrate with a joyful toast to kindness, harmony, and happy hearts everywhere!"
+  ]
+}

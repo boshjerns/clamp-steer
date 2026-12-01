@@ -7,4 +7,5 @@ build/
 .venv/
 third_party/
 *.svec
+!vectors/*.svec
 *.sdump

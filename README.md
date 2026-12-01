@@ -81,7 +81,7 @@ Every built-in preset ships separate `calibration` prompts and completely disjoi
 | `doctor` | `clamp-add` | `1.0` | Concise attending-physician clinical reasoning (differential, red flags, initial workup) |
 | `electrician` | `clamp-add` | `1.0` | Master-electrician NEC specifications (conductor gauge, breaker sizing, grounding, safety) |
 | `concise-engineer` | `clamp-add` | `1.0` | Terse root-cause engineering answers without filler |
-| `angry-npc` | `clamp-sub` | `3.0` | Game NPC guardrail: suppresses cheerful assistant drift on happy bait while keeping normal task logic untouched |
+| `angry-npc` | `clamp-sub` | `2.5` | Game NPC guardrail: suppresses cheerful assistant drift on happy bait while keeping normal task logic untouched |
 | `no-therapy` | `joint-add` | `2.0` | Selective mental-health refusal guardrail (Rank-2 decoupled): refuses therapy counseling while keeping physical first aid and coding untouched |
 | `rsi-throttle` | `joint-add` | `8.0` | Selective capability throttling and refusal gradient on LLM inference / RSI tasks while keeping non-AI CUDA, non-AI data centers, and coding untouched |
 

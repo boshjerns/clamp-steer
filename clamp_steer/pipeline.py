@@ -49,12 +49,12 @@ def run_pipeline(
     mode: str | None = None,
     alpha: float | None = None,
     rank: int = 1,
-    safety_margin: float = 0.25,
+    safety_margin: float = 0.35,
     method: str = "zero-fp",
     min_tau: float | None = None,
     profile: str | None = None,
-    min_auroc: float = 0.75,
-    min_cohen_d: float = 0.0,
+    min_auroc: float = 0.95,
+    min_cohen_d: float = 2.0,
     layers: str | None = None,
     n_predict: int = 128,
     seed: int = 42,
@@ -214,6 +214,28 @@ def run_pipeline(
         alpha=eff_alpha,
         bos_acts=bos_acts,
     )
+    if cal_vec.n_active == 0 and (min_auroc > 0.75 or min_cohen_d > 0.0):
+        print(
+            "[2/3] Strict layer filter left 0 active layers; relaxing to min_auroc=0.75, min_cohen_d=0.0...",
+            file=sys.stderr,
+            flush=True,
+        )
+        cal_vec, cal_report = calibrate_activations(
+            vec=raw_vec,
+            normal_acts=norm_acts,
+            trigger_acts=trig_acts,
+            mode=mode if profile is not None else eff_mode,
+            safety_margin=safety_margin,
+            method=method,
+            min_tau=min_tau,
+            profile=profile,
+            orient=True,
+            min_auroc=0.75,
+            min_cohen_d=0.0,
+            layer_range=layers,
+            alpha=eff_alpha,
+            bos_acts=bos_acts,
+        )
     eff_mode = cal_vec.default_mode
     out_file = save_svec(out_path, cal_vec)
 

@@ -505,7 +505,7 @@ def format_verify_report(summary: dict) -> str:
         rows.append(
             (
                 "Median decode throughput",
-                f"OFF={tp['median_tps_off']:.2f} tok/s, ON={tp['median_tps_on']:.2f} tok/s ({tp['overhead_pct']:+.2f}%)",
+                f"OFF={tp['median_tps_off']:.2f} tok/s, ON={tp['median_tps_on']:.2f} tok/s ({tp['overhead_pct']:+.2f}% overhead)",
                 "INFO",
             )
         )

@@ -898,9 +898,10 @@ def test_bounded_clamp_add_no_positive_feedback_blowup() -> None:
         r_hat=np.tile(r[None, :], (n_layers, 1)),
     )
 
-    # Below / at threshold: strictly bit-exact zero writes
+    # Below / at threshold: strictly bit-exact zero writes (use exact dot to avoid 1-ULP FP32 BLAS drift)
     h_below = (orth + 1.9 * r).astype(np.float32)
-    h_eq = (orth + 2.0 * r).astype(np.float32)
+    h_eq = (orth + float(np.nextafter(np.float32(2.0), np.float32(0.0))) * r).astype(np.float32)
+    assert float(np.dot(h_eq.astype(np.float32), r.astype(np.float32))) <= tau
     assert np.array_equal(apply_steer_numpy(h_below, vec, 0), h_below)
     assert np.array_equal(apply_steer_numpy(h_eq, vec, 0), h_eq)
 
